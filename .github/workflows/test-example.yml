@@ -74,7 +74,6 @@ jobs:
           cache-dependency-glob: requirements.txt
 
       - name: Build buddy-mlir
-        continue-on-error: ${{ matrix.arch == 'arm64' }}
         uses: ./.github/actions/ci-common
         with:
           arch: ${{ matrix.arch }}
@@ -82,6 +81,5 @@ jobs:
           llvm-build-root: ${{ matrix.llvm_build_root }}
 
       - name: Run example tests
-        continue-on-error: ${{ matrix.arch == 'arm64' }}
         run: |
           bash .github/scripts/test_examples.sh "${{ matrix.arch }}"
