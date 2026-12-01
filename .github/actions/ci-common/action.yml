@@ -12,6 +12,11 @@ inputs:
     description: Path to the LLVM build cache root.
     required: true
 
+  pytorch-version:
+    description: PyTorch X.Y series; empty uses the workflow override or shared default.
+    required: false
+    default: ''
+
 runs:
   using: composite
   steps:
@@ -30,6 +35,39 @@ runs:
           echo "LLVM_CACHE_HIT=false" >> "$GITHUB_ENV"
         fi
 
+    - name: Select the PyTorch dependency constraint
+      id: pytorch
+      shell: bash
+      env:
+        PYTORCH_VERSION_INPUT: ${{ inputs.pytorch-version }}
+      run: |
+        set -euo pipefail
+        python - <<'PY'
+        import os
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(".github/scripts").resolve()))
+        from pytorch_versions import selected_dependency_version, selected_versions
+
+        try:
+            explicit = os.environ["PYTORCH_VERSION_INPUT"]
+            if explicit:
+                series = selected_dependency_version(explicit)
+            else:
+                series = selected_versions(
+                    override=os.environ.get("BUDDY_PYTORCH_SERIES_OVERRIDE")
+                )[0]
+        except ValueError as error:
+            print(f"::error::{error}", file=sys.stderr)
+            raise SystemExit(2)
+        constraint = Path(os.environ["RUNNER_TEMP"]) / "buddy-pytorch-dependencies.txt"
+        constraint.write_text(f"torch=={series}.*\n", encoding="utf-8")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print(f"constraint={constraint}", file=output)
+        print(f"PyTorch build dependency: stable {series}.*")
+        PY
+
     - name: Prepare ENV (x64)
       if: ${{ inputs.arch == 'x64' }}
       shell: bash
@@ -40,7 +78,9 @@ runs:
         ccache -M 50G
         echo "CCACHE_MAXSIZE=50G" >> $GITHUB_ENV
 
-        uv pip install --torch-backend cpu -r requirements.txt
+        uv pip install --torch-backend cpu --upgrade-package torch --reinstall-package torch \
+          --prerelease-package torch=disallow \
+          --constraint "${{ steps.pytorch.outputs.constraint }}" -r requirements.txt
 
     - name: Prepare ENV (arm64)
       if: ${{ inputs.arch == 'arm64' }}
@@ -52,7 +92,9 @@ runs:
         ccache -M 50G
         echo "CCACHE_MAXSIZE=50G" >> $GITHUB_ENV
 
-        uv pip install --torch-backend cpu -r requirements.txt
+        uv pip install --torch-backend cpu --upgrade-package torch --reinstall-package torch \
+          --prerelease-package torch=disallow \
+          --constraint "${{ steps.pytorch.outputs.constraint }}" -r requirements.txt
 
     - name: Prepare ENV (riscv64)
       if: ${{ inputs.arch == 'riscv64' }}
@@ -70,7 +112,8 @@ runs:
         # PyPI and the PyTorch index alone.
         uv pip install --index-strategy unsafe-best-match \
           --extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/ \
-          -r requirements.txt
+          --upgrade-package torch --reinstall-package torch --prerelease-package torch=disallow \
+          --constraint "${{ steps.pytorch.outputs.constraint }}" -r requirements.txt
 
     - name: Configure and Build LLVM
       if: ${{ env.LLVM_CACHE_HIT != 'true' }}

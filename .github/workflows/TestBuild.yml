@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      pytorch_versions:
+        description: 'Optional JSON array of 1-3 X.Y series; empty runs all shared defaults'
+        required: false
+        type: string
+        default: ''
+
+env:
+  BUDDY_PYTORCH_SERIES_OVERRIDE: ${{ inputs.pytorch_versions || '' }}
 
 jobs:
   test:
@@ -84,25 +93,24 @@ jobs:
         run: |
           # Newest first: the latest torch releases break most often, so fail
           # fast before spending time on the older, stable ones.
-          if [ "${{ matrix.arch }}" = "riscv64" ]; then
-            # PyPI has no riscv64 torch wheels; the Ruyi index has them.
-            # https://ruyirepo.ruyicommunity.cn/pypi/simple/torch/
-            # Its newest riscv64 build is 2.15.0, which ships the top-level
-            # functorch compatibility package imported by torch._dynamo.
-            torch_versions=(2.15 2.14 2.13 2.12 2.11)
-          else
-            # torch 2.15.0 is on the CPU index and on PyPI, including cp312.
-            torch_versions=(2.15 2.14 2.13 2.12 2.11)
-          fi
+          set -euo pipefail
+          python .github/scripts/pytorch_versions.py \
+            --override "$BUDDY_PYTORCH_SERIES_OVERRIDE" --format lines \
+            > "$RUNNER_TEMP/buddy-pytorch-series.txt"
+          torch_versions=()
+          while IFS= read -r series; do
+            torch_versions+=("$series")
+          done < "$RUNNER_TEMP/buddy-pytorch-series.txt"
 
           for torch_version in "${torch_versions[@]}"; do
             echo "============================================================"
             echo "Testing PyTorch ${torch_version}"
-            torch_packages=("torch==${torch_version}")
+            torch_packages=("torch==${torch_version}.*")
             if [ "${{ matrix.arch }}" = "x64" ]; then
               torch_packages+=("torchvision")
             fi
-            uv_args=(pip install --force-reinstall)
+            uv_args=(pip install --force-reinstall --upgrade-package torch
+              --prerelease-package torch=disallow)
             if [ "${{ matrix.arch }}" = "x64" ]; then
               uv_args+=(--torch-backend cpu)
             elif [ "${{ matrix.arch }}" = "riscv64" ]; then
@@ -116,10 +124,21 @@ jobs:
               "${torch_packages[@]}"
             )
             uv "${uv_args[@]}"
-            python -c 'import textwrap; exec(textwrap.dedent("""
-              import torch
-              print("torch:", torch.__version__)
-            """))'
+            python - "$torch_version" <<'PY'
+          import sys
+          from pathlib import Path
+
+          import torch
+
+          sys.path.insert(0, str(Path(".github/scripts").resolve()))
+          from pytorch_versions import matches_series
+
+          series = sys.argv[1]
+          actual = str(torch.__version__)
+          print(f"PyTorch {actual} (requested series {series})", flush=True)
+          if not matches_series(actual, series):
+              raise SystemExit(f"Expected stable PyTorch {series}.*, found {actual}")
+          PY
             # Only the newest version needs the whole suite: of the 590 cases
             # check-buddy runs, the 268 that import torch while running all live
             # in check-tests, plus the matmul roundtrip in examples/BuddyJIT; the
