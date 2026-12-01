@@ -8438,139 +8438,108 @@ def upsample_nearest2d_vec_op(node, symbol_table):
 
 
 def upsample_trilinear3d_op(node, symbol_table):
-    """
-    Import the upsample_trilinear3d.default operation.
-    From buddy graph ir's `UpsampleTrilinear3dOp` operator to MLIR TOSA operations.
-    aten.upsample_trilinear3d.default(input, output_size, align_corners, scales_d, scales_h, scales_w) -> Tensor
-
-    Implemented by two-stage bilinear resize decomposition in MLIR:
-    1) Resize H/W per depth slice.
-    2) Resize D by treating depth as height of a degenerated 2D image.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    output_size = node.args[1]
-    align_corners = bool(node.args[2]) if len(node.args) > 2 else False
-
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-    input_dtype = ir.RankedTensorType(input_tensor.type).element_type
-    n, c, d, h, w = input_shape
-    out_d, out_h, out_w = [int(v) for v in output_size]
-
-    def _axis_resize_params(in_size: int, out_size: int, align: bool):
-        if in_size <= 1 or out_size <= 1:
-            return 1, 1, 0, 0
-        if align:
-            return out_size - 1, in_size - 1, 0, 0
-
-        scale_n = 2 * out_size
-        scale_d = 2 * in_size
-        offset = in_size - out_size
-        border = out_size - in_size
-
-        a = abs(scale_n)
-        b = abs(scale_d)
-        while b:
-            a, b = b, a % b
-        g = a
-
-        a = g
-        b = abs(offset)
-        while b:
-            a, b = b, a % b
-        g = a if a != 0 else g
-
-        return scale_n // g, scale_d // g, offset // g, border // g
-
-    hy_n, hy_d, hy_off, hy_border = _axis_resize_params(h, out_h, align_corners)
-    wx_n, wx_d, wx_off, wx_border = _axis_resize_params(w, out_w, align_corners)
-
-    scale_hw = _create_shape_operand([hy_n, hy_d, wx_n, wx_d])
-    offset_hw = _create_shape_operand([hy_off, wx_off])
-    border_hw = _create_shape_operand([hy_border, wx_border])
-    mode_attr = ir.StringAttr.get("BILINEAR")
-
-    x = tosa.ReshapeOp(
-        input_tensor,
-        _create_shape_operand([n * c * d, 1, h, w]),
-    ).result
-
-    x = tosa.ResizeOp(
-        ir.RankedTensorType.get([n * c * d, out_h, out_w, 1], input_dtype),
-        tosa.TransposeOp(
-            ir.RankedTensorType.get([n * c * d, h, w, 1], input_dtype),
-            x,
-            _create_permutation_attr([0, 2, 3, 1]),
-        ).result,
-        scale_hw,
-        offset_hw,
-        border_hw,
-        mode_attr,
-    ).result
-
-    x = tosa.TransposeOp(
-        ir.RankedTensorType.get([n * c * d, 1, out_h, out_w], input_dtype),
-        x,
-        _create_permutation_attr([0, 3, 1, 2]),
-    ).result
-
-    x = tosa.ReshapeOp(
-        x,
-        _create_shape_operand([n, c, d, out_h, out_w]),
-    ).result
-
-    x = tosa.TransposeOp(
-        ir.RankedTensorType.get([n, c, out_h, out_w, d], input_dtype),
-        x,
-        _create_permutation_attr([0, 1, 3, 4, 2]),
-    ).result
-
-    x = tosa.ReshapeOp(
-        x,
-        _create_shape_operand([n * c * out_h * out_w, 1, d, 1]),
-    ).result
-
-    dy_n, dy_d, dy_off, dy_border = _axis_resize_params(d, out_d, align_corners)
-    scale_d = _create_shape_operand([dy_n, dy_d, 1, 1])
-    offset_d = _create_shape_operand([dy_off, 0])
-    border_d = _create_shape_operand([dy_border, 0])
-
-    x = tosa.ResizeOp(
-        ir.RankedTensorType.get(
-            [n * c * out_h * out_w, out_d, 1, 1],
-            input_dtype,
-        ),
-        tosa.TransposeOp(
-            ir.RankedTensorType.get(
-                [n * c * out_h * out_w, d, 1, 1], input_dtype
-            ),
-            x,
-            _create_permutation_attr([0, 2, 3, 1]),
-        ).result,
-        scale_d,
-        offset_d,
-        border_d,
-        mode_attr,
-    ).result
-
-    x = tosa.TransposeOp(
-        ir.RankedTensorType.get(
-            [n * c * out_h * out_w, 1, out_d, 1], input_dtype
-        ),
-        x,
-        _create_permutation_attr([0, 3, 1, 2]),
-    ).result
-
-    x = tosa.ReshapeOp(
-        x,
-        _create_shape_operand([n, c, out_h, out_w, out_d]),
-    ).result
-
-    x = tosa.TransposeOp(
-        ir.RankedTensorType.get([n, c, out_d, out_h, out_w], input_dtype),
-        x,
-        _create_permutation_attr([0, 1, 4, 2, 3]),
+    """Interpolate NCDHW tensors directly with ATen's source coordinates."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    source_type = ir.RankedTensorType(source.type)
+    input_shape = list(source_type.shape)
+    output_shape = input_shape[:2] + list(node.args[1])
+    align_corners = bool(node.args[2])
+    scales = tuple(node.args[3:]) + (None,) * 3
+    if any(dim < 0 for dim in input_shape + output_shape):
+        raise NotImplementedError("trilinear3d requires static shapes")
+    if any(dim <= 0 for dim in input_shape[2:] + output_shape[2:]):
+        raise ValueError("trilinear3d requires positive spatial extents")
+    element = source_type.element_type
+    acc_type = (
+        ir.F32Type.get()
+        if isinstance(element, (ir.F16Type, ir.BF16Type))
+        else element
     )
-    return x
+    if not isinstance(acc_type, (ir.F32Type, ir.F64Type)):
+        raise NotImplementedError(
+            "trilinear3d requires a floating-point tensor"
+        )
+
+    index_type = ir.IndexType.get()
+    i64 = ir.IntegerType.get_signless(64)
+
+    def number(value):
+        return arith.ConstantOp(
+            acc_type, ir.FloatAttr.get(acc_type, value)
+        ).result
+
+    zero, half, one = map(number, (0.0, 0.5, 1.0))
+    output = tensor.EmptyOp(output_shape, element).result
+    op = linalg.GenericOp(
+        [output.type],
+        [],
+        [output],
+        ir.ArrayAttr.get([ir.AffineMapAttr.get(ir.AffineMap.get_identity(5))]),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * 5
+        ),
+    )
+    block = ir.Block.create_at_start(op.region, [element])
+    with ir.InsertionPoint(block):
+        indices = [linalg.IndexOp(dim).result for dim in range(5)]
+        axes = []
+        for dst, in_size, out_size, scale in zip(
+            indices[2:], input_shape[2:], output_shape[2:], scales[:3]
+        ):
+            if in_size == out_size:
+                axes.append((dst, dst, zero))
+                continue
+            if align_corners:
+                ratio = (in_size - 1) / (out_size - 1) if out_size > 1 else 0.0
+            else:
+                ratio = (
+                    1.0 / scale
+                    if scale is not None and scale > 0
+                    else in_size / out_size
+                )
+            x = arith.SIToFPOp(
+                acc_type, arith.IndexCastOp(i64, dst).result
+            ).result
+            if not align_corners:
+                x = arith.AddFOp(x, half).result
+            x = arith.MulFOp(x, number(ratio)).result
+            if not align_corners:
+                x = arith.MaximumFOp(arith.SubFOp(x, half).result, zero).result
+            floored = math.FloorOp(x).result
+            low_i = arith.FPToSIOp(i64, floored).result
+            last = arith.ConstantOp(i64, in_size - 1).result
+            upper = arith.AddIOp(low_i, arith.ConstantOp(i64, 1).result).result
+            high_i = arith.MinSIOp(upper, last).result
+            low_i = arith.MinSIOp(low_i, last).result
+            weight = arith.SubFOp(x, floored).result
+            axes.append(
+                (
+                    arith.IndexCastOp(index_type, low_i).result,
+                    arith.IndexCastOp(index_type, high_i).result,
+                    weight,
+                )
+            )
+
+        def interpolate(depth, coords):
+            if depth == 3:
+                value = tensor.ExtractOp(source, indices[:2] + coords).result
+                return (
+                    arith.ExtFOp(acc_type, value).result
+                    if value.type != acc_type
+                    else value
+                )
+            lo, hi, weight = axes[depth]
+            a = interpolate(depth + 1, coords + [lo])
+            b = interpolate(depth + 1, coords + [hi])
+            first = arith.MulFOp(a, arith.SubFOp(one, weight).result).result
+            second = arith.MulFOp(b, weight).result
+            return arith.AddFOp(first, second).result
+
+        result = interpolate(0, [])
+        if result.type != element:
+            result = arith.TruncFOp(element, result).result
+        linalg.YieldOp([result])
+    return op
 
 
 def grid_sampler_2d_op(node, symbol_table):
