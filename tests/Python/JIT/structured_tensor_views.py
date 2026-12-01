@@ -85,8 +85,8 @@ def col_values(output, kernel, dilation, padding, stride, batch):
 
 def cases():
     # Both FP element sizes, rank-zero complex outputs, and a strided input.
-    for dtype in (torch.float32,):
-        for scalar in (False,):
+    for dtype in (torch.float32, torch.float64):
+        for scalar in (False, True):
             shape = (2,) if scalar else (2, 3, 2)
             value = torch.arange(2 if scalar else 12, dtype=dtype).reshape(
                 shape
@@ -127,7 +127,7 @@ def cases():
 
     # Batched overlap with padding, and unbatched dilation/unequal strides.
     for decompose in (False, True):
-        for batch in (2,):
+        for batch in (2, 0):
             output, kernel, dilation, padding, stride = (
                 ([4, 5], [2, 2], [1, 1], [1, 1], [1, 1])
                 if batch
