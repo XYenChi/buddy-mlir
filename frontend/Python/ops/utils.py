@@ -93,7 +93,7 @@ def mlir_element_type_get(type_name):
             return ir.ComplexType.get(ir.F32Type.get())
         case TensorDType.Complex128:
             return ir.ComplexType.get(ir.F64Type.get())
-        case TensorDType.Int8:
+        case TensorDType.Int8 | TensorDType.UInt8:
             return ir.IntegerType.get_signless(8)
         case TensorDType.Int32:
             return ir.IntegerType.get_signless(32)

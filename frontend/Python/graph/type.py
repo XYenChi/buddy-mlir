@@ -49,6 +49,7 @@ class TensorDType(Enum):
     """
 
     Int8 = "int8"
+    UInt8 = "uint8"
     Int32 = "int32"
     Int64 = "int64"
     Float16 = "float16"

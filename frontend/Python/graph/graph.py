@@ -666,7 +666,13 @@ class Graph:
         self._output_memref = []
         output_ranks = []
         output_dtypes = []
-        for out_node in outputs:
+        result_names = next(
+            node.args for node in self._body if isinstance(node, OutputOp)
+        )
+        result_meta = {
+            node.name: node.tensor_meta.get("dtype") for node in self._body
+        }
+        for out_node, result_name in zip(outputs, result_names, strict=True):
             out_type = ir.RankedTensorType(out_node.type)
             shape = list(out_type.shape)
             dtype = out_type.element_type
@@ -674,7 +680,12 @@ class Graph:
                 case "i1":
                     np_type = np.dtype(np.bool_)
                 case "i8":
-                    np_type = np.dtype(np.int8)
+                    logical_type = result_meta.get(str(result_name))
+                    np_type = np.dtype(
+                        np.uint8
+                        if logical_type is TensorDType.UInt8
+                        else np.int8
+                    )
                 case "i32":
                     np_type = np.dtype(np.int32)
                 case "i64":
@@ -908,7 +919,7 @@ class GraphImporter:
             NotImplementedError: If the given dtype is not supported.
         """
         match dtype:
-            case TensorDType.Int8:
+            case TensorDType.Int8 | TensorDType.UInt8:
                 return ir.IntegerType.get_signless(8)
             case TensorDType.Int32:
                 return ir.IntegerType.get_signless(32)

@@ -77,6 +77,49 @@ def _decompose_eye(
     return (rows[:, None] == cols).to(dtype or torch.get_default_dtype())
 
 
+def _validate_uint8_graph(nodes):
+    """Prevent unsigned bytes from entering lowerings that assume signed i8."""
+
+    def metadata(node):
+        if not isinstance(node, torch.fx.Node):
+            return None
+        meta = node.meta.get("val")
+        if meta is None:
+            meta = node.meta.get("tensor_meta")
+        return meta
+
+    def has_uint8(meta):
+        if hasattr(meta, "dtype"):
+            return meta.dtype == torch.uint8
+        if isinstance(meta, (tuple, list)):
+            return any(has_uint8(item) for item in meta)
+        return False
+
+    for node in nodes:
+        if node.op in ("placeholder", "output"):
+            continue
+        touches_uint8 = has_uint8(metadata(node)) or any(
+            has_uint8(metadata(arg)) for arg in node.all_input_nodes
+        )
+        if not touches_uint8:
+            continue
+        # i8 addition has bit-identical wrapping semantics for signed and
+        # unsigned bytes. Casts/comparisons do not, so keep rejecting them.
+        if (
+            node.op == "call_function"
+            and node.target is torch.ops.aten.add.Tensor
+            and len(node.args) == 2
+            and node.kwargs.get("alpha", 1) == 1
+            and getattr(metadata(node), "dtype", None) == torch.uint8
+            and all(
+                getattr(metadata(arg), "dtype", None) == torch.uint8
+                for arg in node.args
+            )
+        ):
+            continue
+        raise NotImplementedError(f"Unsupported uint8 operation: {node.target}")
+
+
 class DynamoCompiler:
     """
     Dynamo Compiler is one of the frontends of Buddy Compiler.
@@ -717,6 +760,8 @@ class DynamoCompiler:
                 return TensorDType.Int64
             case "torch.int32":
                 return TensorDType.Int32
+            case "torch.uint8":
+                return TensorDType.UInt8
             case "torch.int8":
                 return TensorDType.Int8
             case "torch.float16":
@@ -1003,6 +1048,7 @@ class DynamoCompiler:
             input_nodes = []
             other_nodes = []
             all_nodes = list(_gm.graph.nodes)
+            _validate_uint8_graph(all_nodes)
             # ===--------------------------------------------------
             # 2. Second traverse the graph
             # collect each type of nodes into the corresponding list.
