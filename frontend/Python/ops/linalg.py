@@ -9870,91 +9870,45 @@ def view_as_complex_op(
     node: ViewAsComplexOp,
     symbol_table: dict[tuple[str, int], ir.Operation],
 ):
-    """Lower aten.view_as_complex by slicing trailing size-2 real/imag lanes."""
+    """Read each real/imag pair without reinterpreting strided tensor slices."""
     input_tensor = symbol_table.get((str(node.args[0]), 0), node.args[0])
     input_type = ir.RankedTensorType(input_tensor.type)
     input_shape = list(input_type.shape)
-    if len(input_shape) < 1 or input_shape[-1] != 2:
-        raise NotImplementedError("view_as_complex requires trailing dim == 2")
-
     out_shape = list(node.tensor_meta["shape"])
-    base_shape = input_shape[:-1]
-    if out_shape != base_shape:
+    if not input_shape or input_shape[-1] != 2:
+        raise NotImplementedError("view_as_complex requires trailing dim == 2")
+    if out_shape != input_shape[:-1]:
         raise NotImplementedError("view_as_complex shape mismatch")
     out_dtype = mlir_element_type_get(node.tensor_meta["dtype"])
     if not isinstance(out_dtype, ir.ComplexType):
         raise NotImplementedError("view_as_complex requires complex output")
 
-    rank = len(input_shape)
-    offsets0 = [0] * rank
-    offsets1 = [0] * rank
-    offsets1[-1] = 1
-    sizes = list(input_shape)
-    sizes[-1] = 1
-    strides = [1] * rank
-
-    slice_type = ir.RankedTensorType.get(sizes, input_type.element_type)
-    offsets0_attr = ir._denseI64ArrayAttr(offsets0, None)
-    offsets1_attr = ir._denseI64ArrayAttr(offsets1, None)
-    sizes_attr = ir._denseI64ArrayAttr(sizes, None)
-    strides_attr = ir._denseI64ArrayAttr(strides, None)
-    re_slice = tensor.ExtractSliceOp(
-        slice_type,
-        input_tensor,
-        [],
-        [],
-        [],
-        offsets0_attr,
-        sizes_attr,
-        strides_attr,
-    ).result
-    im_slice = tensor.ExtractSliceOp(
-        slice_type,
-        input_tensor,
-        [],
-        [],
-        [],
-        offsets1_attr,
-        sizes_attr,
-        strides_attr,
-    ).result
-
-    base_shape_val = _const_shape_operand(base_shape)
-    re_tensor = tosa.ReshapeOp(re_slice, base_shape_val).result
-    im_tensor = tosa.ReshapeOp(im_slice, base_shape_val).result
-
-    out_init = tensor.EmptyOp(out_shape, out_dtype)
+    rank = len(out_shape)
+    dims = [ir.AffineDimExpr.get(i) for i in range(rank)]
+    real_map = ir.AffineMap.get(rank, 0, dims + [ir.AffineConstantExpr.get(0)])
+    imag_map = ir.AffineMap.get(rank, 0, dims + [ir.AffineConstantExpr.get(1)])
+    identity = ir.AffineMap.get(rank, 0, dims)
     out_type = ir.RankedTensorType.get(out_shape, out_dtype)
-    identity = _safe_get_permutation(list(range(len(out_shape))))
+    out_init = tensor.EmptyOp(out_shape, out_dtype)
     op = linalg.GenericOp(
         [out_type],
-        [re_tensor, im_tensor],
+        [input_tensor, input_tensor],
         [out_init],
         ir.ArrayAttr.get(
-            [
-                ir.AffineMapAttr.get(identity),
-                ir.AffineMapAttr.get(identity),
-                ir.AffineMapAttr.get(identity),
-            ]
+            [ir.AffineMapAttr.get(m) for m in (real_map, imag_map, identity)]
         ),
         ir.ArrayAttr.get(
-            [ir.Attribute.parse("#linalg.iterator_type<parallel>")]
-            * len(out_shape)
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
         ),
     )
     block = ir.Block.create_at_start(
-        op.region,
-        [
-            input_type.element_type,
-            input_type.element_type,
-            out_dtype,
-        ],
+        op.region, [input_type.element_type, input_type.element_type, out_dtype]
     )
-    cplx = complex_dialect.CreateOp(
+    value = complex_dialect.CreateOp(
         out_dtype, block.arguments[0], block.arguments[1]
     )
-    block.append(cplx)
-    block.append(linalg.YieldOp([cplx.result]))
+    block.append(value)
+    block.append(linalg.YieldOp([value.result]))
     return op.results[0]
 
 

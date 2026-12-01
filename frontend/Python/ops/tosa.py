@@ -2771,29 +2771,42 @@ def unsqueeze_op(node: UnsqueezeOp, symbol_table):
 
 
 def select_op(node: SelectOp, symbol_table):
-    """
-    Import the select operation.
-    From buddy graph ir's `SelectOp` operator to MLIR TOSA `reshape`
-    operation.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    dim = node.args[1]
-    index = node.args[2]
-
-    sizes = ir.RankedTensorType(input_tensor.type).shape
-
-    new_sizes = sizes[:dim] + [1] + sizes[dim + 1 :]
-    start = [0] * len(sizes)
-    start[dim] = index
-
-    result_element_type = ir.RankedTensorType(input_tensor.type).element_type
-    output_type = ir.RankedTensorType.get(new_sizes, result_element_type)
-    start_operand = _create_shape_operand(start)
-    size_operand = _create_shape_operand(new_sizes)
-    op = tosa.SliceOp(output_type, input_tensor, start_operand, size_operand)
-
-    reshape_sizes = sizes[:dim] + sizes[dim + 1 :]
-    return _reshape_or_extract_for_complex(op.results[0], reshape_sizes)
+    """Select a dimension with an affine map, preserving the source layout."""
+    input_tensor = symbol_table[(str(node.args[0]), 0)]
+    input_type = ir.RankedTensorType(input_tensor.type)
+    shape = list(input_type.shape)
+    dim = int(node.args[1])
+    if dim < 0:
+        dim += len(shape)
+    if not 0 <= dim < len(shape):
+        raise IndexError("select dimension out of range")
+    index = int(node.args[2])
+    if index < 0:
+        index += shape[dim]
+    if not 0 <= index < shape[dim]:
+        raise IndexError("select index out of range")
+    out_shape = shape[:dim] + shape[dim + 1 :]
+    rank = len(out_shape)
+    dims = [ir.AffineDimExpr.get(i) for i in range(rank)]
+    source_dims = dims[:dim] + [ir.AffineConstantExpr.get(index)] + dims[dim:]
+    source_map = ir.AffineMap.get(rank, 0, source_dims)
+    result_map = ir.AffineMap.get(rank, 0, dims)
+    out_type = ir.RankedTensorType.get(out_shape, input_type.element_type)
+    out_init = tensor.EmptyOp(out_shape, input_type.element_type)
+    op = linalg.GenericOp(
+        [out_type],
+        [input_tensor],
+        [out_init],
+        ir.ArrayAttr.get(
+            [ir.AffineMapAttr.get(m) for m in (source_map, result_map)]
+        ),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+        ),
+    )
+    block = ir.Block.create_at_start(op.region, [input_type.element_type] * 2)
+    block.append(linalg.YieldOp([block.arguments[0]]))
+    return op.results[0]
 
 
 def slice_op(node: SliceOp, symbol_table):
@@ -8663,12 +8676,9 @@ def grid_sampler_2d_op(node, symbol_table):
                     y = _to_pixel(gy, f_h_in, f_h_in_m1)
 
                     if interpolation_mode == 1:
-                        x_round = math.FloorOp(
-                            arith.AddFOp(x, f_half).result
-                        ).result
-                        y_round = math.FloorOp(
-                            arith.AddFOp(y, f_half).result
-                        ).result
+                        # ATen uses nearbyint: half-way coordinates round to even.
+                        x_round = math.RoundEvenOp(x).result
+                        y_round = math.RoundEvenOp(y).result
                         xi64 = arith.FPToSIOp(i64_ty, x_round).result
                         yi64 = arith.FPToSIOp(i64_ty, y_round).result
                         val = _load_or_zero(n, c, yi64, xi64)
