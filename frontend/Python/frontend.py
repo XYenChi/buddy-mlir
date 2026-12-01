@@ -66,6 +66,17 @@ def _is_unsupported_get_attr(gm_node) -> bool:
     return gm_node.op == "get_attr" and "_tensor_constant" not in gm_node.name
 
 
+def _decompose_eye(
+    n, m=None, *, dtype=None, layout=None, device=None, pin_memory=None
+):
+    """Use signed row/column indices instead of uint8 iota intermediates."""
+    if layout not in (None, torch.strided) or pin_memory:
+        raise NotImplementedError("eye supports ordinary strided CPU output")
+    rows = torch.arange(n, dtype=torch.int64, device=device)
+    cols = torch.arange(n if m is None else m, dtype=torch.int64, device=device)
+    return (rows[:, None] == cols).to(dtype or torch.get_default_dtype())
+
+
 class DynamoCompiler:
     """
     Dynamo Compiler is one of the frontends of Buddy Compiler.
@@ -902,6 +913,17 @@ class DynamoCompiler:
         buddy_node._tensor_meta["dtype"] = node_output_dtype
         return buddy_node
 
+    def _decompositions_for_capture(self):
+        from torch._decomp import decomposition_table
+
+        selected = dict(self._aot_autograd_decomposition or {})
+        for op in (torch.ops.aten.eye.default, torch.ops.aten.eye.m):
+            if op not in selected or selected[op] is decomposition_table.get(
+                op
+            ):
+                selected[op] = _decompose_eye
+        return selected
+
     def _compile_fx(
         self,
         gm: torch.fx.GraphModule,
@@ -1204,7 +1226,7 @@ class DynamoCompiler:
             gm,
             inputs,
             fw_compiler=_compiler,
-            decompositions=self._aot_autograd_decomposition,
+            decompositions=self._decompositions_for_capture(),
         )
 
     def __call__(
@@ -1282,7 +1304,7 @@ class DynamoCompiler:
 
             fx_gm = make_fx(
                 _fallback_model,
-                decomposition_table=self._aot_autograd_decomposition,
+                decomposition_table=self._decompositions_for_capture(),
             )(*tensor_args)
             self._compile_fx(fx_gm, tensor_args)
             return self._imported_graphs
