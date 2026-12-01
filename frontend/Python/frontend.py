@@ -178,6 +178,21 @@ class DynamoCompiler:
         if primary_registry is None:
             primary_registry = {}
         self._func_name = func_name
+        # The Inductor adaptive-max-pool3d decomposition introduces its own
+        # stride-order primitive. Keep the ATen op for our direct lowering;
+        # erasing that primitive would silently discard a layout constraint.
+        # Copy the known Inductor table and preserve caller-defined overrides.
+        if aot_autograd_decomposition is not None:
+            from torch._inductor.decomposition import decompositions
+
+            adaptive_pool = torch.ops.aten.adaptive_max_pool3d.default
+            if (
+                adaptive_pool in aot_autograd_decomposition
+                and aot_autograd_decomposition[adaptive_pool]
+                is decompositions.get(adaptive_pool)
+            ):
+                aot_autograd_decomposition = dict(aot_autograd_decomposition)
+                aot_autograd_decomposition.pop(adaptive_pool)
         self._aot_autograd_decomposition = aot_autograd_decomposition
         self._verbose = verbose
         self._verbose_path = (
@@ -275,7 +290,7 @@ class DynamoCompiler:
             "avg_pool3d.default": AvgPool3dOp,
             "adaptive_max_pool1d.default": AdaptiveMaxPool1dOp,
             "adaptive_max_pool2d.default": AdaptiveMaxPool2dOp,
-            "adaptive_max_pool3d.default": MaxPool3dOp,
+            "adaptive_max_pool3d.default": AdaptiveMaxPool3dOp,
             "adaptive_avg_pool1d.default": AdaptiveAvgPool1dOp,
             "_adaptive_avg_pool2d.default": AdaptiveAvgPool2dOp,
             "_adaptive_avg_pool3d.default": AdaptiveAvgPool3dOp,

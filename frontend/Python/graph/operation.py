@@ -663,6 +663,14 @@ class MaxPool1dOp(Op):
         self._layout = "NCW"
 
 
+class AdaptiveMaxPool3dOp(Op):
+    """Adaptive three-dimensional pooling with values and input indices."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
 class MaxPool3dOp(Op):
     def __init__(self) -> None:
         super().__init__()

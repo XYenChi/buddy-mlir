@@ -26,6 +26,7 @@ import numpy
 from buddy_mlir.dialects import (
     arith,
     bufferization,
+    cf,
     linalg,
     math,
     memref,
@@ -7075,6 +7076,127 @@ def fractional_max_pool2d_op(
     return output_result, indices_result
 
 
+def adaptive_max_pool3d_op(node, symbol_table):
+    """Pool exact floor/ceil bins, including overlapping adaptive regions."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    source_type = ir.RankedTensorType(source.type)
+    shape = list(source_type.shape)
+    dtype = source_type.element_type
+    output_size = node.args[1]
+    output_size = (
+        [output_size] * 3 if isinstance(output_size, int) else list(output_size)
+    )
+    if len(shape) not in (4, 5) or any(size < 0 for size in shape):
+        raise NotImplementedError(
+            "adaptive_max_pool3d requires static rank-4/5 input"
+        )
+    if len(output_size) != 3 or any(
+        not isinstance(size, int) or size <= 0 for size in output_size
+    ):
+        raise NotImplementedError(
+            "adaptive_max_pool3d requires positive static output sizes"
+        )
+    if any(size <= 0 for size in shape[-3:]) or not isinstance(
+        dtype, ir.FloatType
+    ):
+        raise NotImplementedError(
+            "adaptive_max_pool3d requires nonempty real floating spatial input"
+        )
+    output_shape = shape[:-3] + output_size
+    index_type = ir.IndexType.get()
+    i64 = ir.IntegerType.get_signless(64)
+    c0 = arith.ConstantOp(index_type, 0).result
+    c1 = arith.ConstantOp(index_type, 1).result
+    spatial = [arith.ConstantOp(index_type, size).result for size in shape[-3:]]
+    extents = [
+        arith.ConstantOp(index_type, size).result for size in output_size
+    ]
+    values = memref.AllocOp(
+        ir.MemRefType.get(output_shape, dtype), [], []
+    ).result
+    indices = memref.AllocOp(
+        ir.MemRefType.get(output_shape, i64), [], []
+    ).result
+
+    def flat_position(coordinates):
+        depth, height, width = coordinates
+        flat = arith.AddIOp(
+            arith.MulIOp(depth, spatial[1]).result, height
+        ).result
+        return arith.AddIOp(arith.MulIOp(flat, spatial[2]).result, width).result
+
+    def pool(coordinates):
+        starts, ends = [], []
+        for axis, position in enumerate(coordinates[-3:]):
+            starts.append(
+                arith.DivUIOp(
+                    arith.MulIOp(position, spatial[axis]).result, extents[axis]
+                ).result
+            )
+            next_position = arith.AddIOp(position, c1).result
+            numerator = arith.MulIOp(next_position, spatial[axis]).result
+            numerator = arith.AddIOp(
+                numerator, arith.SubIOp(extents[axis], c1).result
+            ).result
+            ends.append(arith.DivUIOp(numerator, extents[axis]).result)
+        first = tensor.ExtractOp(source, coordinates[:-3] + starts).result
+        first_index = flat_position(starts)
+
+        def reduce_axis(axis, positions, carried):
+            if axis == 3:
+                value = tensor.ExtractOp(
+                    source, coordinates[:-3] + positions
+                ).result
+                larger = arith.CmpFOp(
+                    arith.CmpFPredicate.OGT, value, carried[0]
+                ).result
+                is_nan = arith.CmpFOp(
+                    arith.CmpFPredicate.UNO, value, value
+                ).result
+                chosen = arith.OrIOp(larger, is_nan).result
+                return [
+                    arith.SelectOp(chosen, value, carried[0]).result,
+                    arith.SelectOp(
+                        chosen, flat_position(positions), carried[1]
+                    ).result,
+                ]
+            loop = scf.ForOp(starts[axis], ends[axis], c1, carried)
+            with ir.InsertionPoint(loop.body):
+                next_values = reduce_axis(
+                    axis + 1,
+                    positions + [loop.induction_variable],
+                    list(loop.inner_iter_args),
+                )
+                scf.YieldOp(next_values)
+            return list(loop.results)
+
+        value, position = reduce_axis(0, [], [first, first_index])
+        memref.StoreOp(value, values, coordinates)
+        memref.StoreOp(
+            arith.IndexCastOp(i64, position).result, indices, coordinates
+        )
+
+    def visit(depth, coordinates):
+        if depth == len(output_shape):
+            pool(coordinates)
+        else:
+            bound = arith.ConstantOp(index_type, output_shape[depth]).result
+            loop = scf.ForOp(c0, bound, c1)
+            with ir.InsertionPoint(loop.body):
+                visit(depth + 1, coordinates + [loop.induction_variable])
+                scf.YieldOp([])
+
+    visit(0, [])
+    return (
+        bufferization.ToTensorOp(
+            ir.RankedTensorType.get(output_shape, dtype), values, restrict=True
+        ),
+        bufferization.ToTensorOp(
+            ir.RankedTensorType.get(output_shape, i64), indices, restrict=True
+        ),
+    )
+
+
 def max_pool3d_op(
     node: MaxPool3dOp,
     symbol_table: dict[tuple[str, int], ir.Operation],
@@ -8323,161 +8445,158 @@ def topk_op(
     return values_result, indices_result
 
 
-def kthvalue_op(
-    node: KthValueOp,
-    symbol_table: dict[tuple[str, int], ir.Operation],
-):
+def kthvalue_op(node, symbol_table):
+    """Select a static-axis order statistic without modifying the input.
+
+    Equal values use their first unused index; PyTorch leaves tie order open.
+    NaNs sort after numbers. The quadratic search supports arbitrary static
+    ranks and axes without an input-sized mutable sorting buffer.
     """
-    Import the kthvalue operation.
-    From buddy KthValueOp to MLIR operations using scf.for loops.
-    aten.kthvalue(input, k, dim, keepdim) -> (values, indices)
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
+    source = symbol_table[(str(node.args[0]), 0)]
+    source_type = ir.RankedTensorType(source.type)
+    shape = list(source_type.shape)
+    dtype = source_type.element_type
     k = node.args[1]
-    dim = node.args[2] if len(node.args) > 2 else -1
-    keepdim = node.args[3] if len(node.args) > 3 else False
-
-    if not isinstance(k, int):
-        raise NotImplementedError("kthvalue requires static integer k")
-
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-    input_dtype = ir.RankedTensorType(input_tensor.type).element_type
-    if len(input_shape) != 1:
-        raise NotImplementedError("kthvalue only supports rank-1 tensors")
-
-    if dim < 0:
-        dim += 1
-    if dim != 0:
-        raise NotImplementedError("kthvalue only supports dim=0")
-
-    n = input_shape[0]
-    if n < 0:
-        raise NotImplementedError("kthvalue requires static dimension")
-    if k < 1 or k > n:
-        raise NotImplementedError("kthvalue k out of range")
-
-    shape_meta = node.tensor_meta["shape"]
-    if isinstance(shape_meta, tuple):
-        values_shape = list(shape_meta[0])
-        indices_shape = list(shape_meta[1])
-    else:
-        values_shape = list(shape_meta)
-        indices_shape = list(shape_meta)
-
-    values_type = ir.RankedTensorType.get(values_shape, input_dtype)
-    indices_type = ir.RankedTensorType.get(
-        indices_shape, ir.IntegerType.get_signless(64)
+    dim = node.args[2] if len(node.args) > 2 else node.kwargs.get("dim", -1)
+    keepdim = (
+        node.args[3]
+        if len(node.args) > 3
+        else node.kwargs.get("keepdim", False)
     )
+    if not isinstance(k, int) or any(size < 0 for size in shape):
+        raise NotImplementedError(
+            "kthvalue requires static shapes and integer k"
+        )
+    rank = len(shape)
+    dim = dim + max(rank, 1) if dim < 0 else dim
+    if dim < 0 or dim >= max(rank, 1):
+        raise ValueError("kthvalue dim out of range")
+    length = shape[dim] if rank else 1
+    if not 1 <= k <= length:
+        raise ValueError("kthvalue k out of range")
+    is_float = isinstance(dtype, (ir.FloatType, ir.BF16Type))
+    if not is_float and not isinstance(dtype, ir.IntegerType):
+        raise NotImplementedError("kthvalue requires floating or integer input")
+    if not is_float and ir.IntegerType(dtype).width == 1:
+        raise NotImplementedError("kthvalue does not support bool input")
 
-    values_memref = memref.AllocOp(
-        ir.MemRefType.get(values_shape, input_dtype), [], []
-    )
-    indices_memref = memref.AllocOp(
-        ir.MemRefType.get(indices_shape, ir.IntegerType.get_signless(64)),
-        [],
-        [],
-    )
-
-    input_memref = bufferization.ToBufferOp(
-        ir.MemRefType.get(input_shape, input_dtype), input_tensor
+    output_shape = shape.copy()
+    if rank:
+        if keepdim:
+            output_shape[dim] = 1
+        else:
+            output_shape.pop(dim)
+    index_type = ir.IndexType.get()
+    i64 = ir.IntegerType.get_signless(64)
+    c0 = arith.ConstantOp(index_type, 0).result
+    c1 = arith.ConstantOp(index_type, 1).result
+    bound = arith.ConstantOp(index_type, length).result
+    target = arith.ConstantOp(index_type, k - 1).result
+    zero = arith.ConstantOp(
+        dtype,
+        ir.FloatAttr.get(dtype, 0.0)
+        if is_float
+        else ir.IntegerAttr.get(dtype, 0),
+    ).result
+    values_mem = memref.AllocOp(
+        ir.MemRefType.get(output_shape, dtype), [], []
+    ).result
+    indices_mem = memref.AllocOp(
+        ir.MemRefType.get(output_shape, i64), [], []
     ).result
 
-    temp_indices = memref.AllocOp(
-        ir.MemRefType.get(input_shape, ir.IntegerType.get_signless(64)),
-        [],
-        [],
-    )
-
-    c0 = arith.ConstantOp(
-        ir.IndexType.get(), ir.IntegerAttr.get(ir.IndexType.get(), 0)
-    )
-    c1 = arith.ConstantOp(
-        ir.IndexType.get(), ir.IntegerAttr.get(ir.IndexType.get(), 1)
-    )
-    cN = arith.ConstantOp(
-        ir.IndexType.get(), ir.IntegerAttr.get(ir.IndexType.get(), n)
-    )
-
-    init_loop = scf.ForOp(c0.result, cN.result, c1.result)
-    with ir.InsertionPoint(init_loop.body):
-        idx_val = arith.IndexCastOp(
-            ir.IntegerType.get_signless(64), init_loop.induction_variable
-        )
-        memref.StoreOp(
-            idx_val, temp_indices.result, [init_loop.induction_variable]
-        )
-        scf.YieldOp(init_loop.inner_iter_args)
-
-    outer_ub = arith.ConstantOp(
-        ir.IndexType.get(), ir.IntegerAttr.get(ir.IndexType.get(), n - 1)
-    )
-    pass_loop = scf.ForOp(c0.result, outer_ub.result, c1.result)
-    with ir.InsertionPoint(pass_loop.body):
-        inner_ub = arith.SubIOp(outer_ub.result, pass_loop.induction_variable)
-        compare_loop = scf.ForOp(c0.result, inner_ub, c1.result)
-        with ir.InsertionPoint(compare_loop.body):
-            next_idx = arith.AddIOp(compare_loop.induction_variable, c1.result)
-            val_curr = memref.LoadOp(
-                input_memref, [compare_loop.induction_variable]
+    def visit_axis(coordinates):
+        select = scf.ForOp(c0, bound, c1, [zero, c0])
+        with ir.InsertionPoint(select.body):
+            candidate_index = select.induction_variable
+            candidate_coordinates = list(coordinates)
+            if rank:
+                candidate_coordinates[dim] = candidate_index
+            candidate = tensor.ExtractOp(source, candidate_coordinates).result
+            count = scf.ForOp(c0, bound, c1, [c0])
+            with ir.InsertionPoint(count.body):
+                other_coordinates = list(coordinates)
+                if rank:
+                    other_coordinates[dim] = count.induction_variable
+                other = tensor.ExtractOp(source, other_coordinates).result
+                if is_float:
+                    less = arith.CmpFOp(
+                        arith.CmpFPredicate.OLT, other, candidate
+                    ).result
+                    equal = arith.CmpFOp(
+                        arith.CmpFPredicate.OEQ, other, candidate
+                    ).result
+                    candidate_nan = arith.CmpFOp(
+                        arith.CmpFPredicate.UNO, candidate, candidate
+                    ).result
+                    other_nan = arith.CmpFOp(
+                        arith.CmpFPredicate.UNO, other, other
+                    ).result
+                    before_nan = arith.AndIOp(
+                        candidate_nan,
+                        arith.CmpFOp(
+                            arith.CmpFPredicate.ORD, other, other
+                        ).result,
+                    ).result
+                    less = arith.OrIOp(less, before_nan).result
+                    equal = arith.OrIOp(
+                        equal, arith.AndIOp(candidate_nan, other_nan).result
+                    ).result
+                else:
+                    less = arith.CmpIOp(
+                        arith.CmpIPredicate.slt, other, candidate
+                    ).result
+                    equal = arith.CmpIOp(
+                        arith.CmpIPredicate.eq, other, candidate
+                    ).result
+                earlier = arith.CmpIOp(
+                    arith.CmpIPredicate.slt,
+                    count.induction_variable,
+                    candidate_index,
+                ).result
+                precedes = arith.OrIOp(
+                    less, arith.AndIOp(equal, earlier).result
+                ).result
+                increment = arith.SelectOp(precedes, c1, c0).result
+                scf.YieldOp(
+                    [arith.AddIOp(count.inner_iter_args[0], increment).result]
+                )
+            chosen = arith.CmpIOp(
+                arith.CmpIPredicate.eq, count.result, target
             ).result
-            val_next = memref.LoadOp(input_memref, [next_idx]).result
-
-            idx_curr = memref.LoadOp(
-                temp_indices.result, [compare_loop.induction_variable]
+            value = arith.SelectOp(
+                chosen, candidate, select.inner_iter_args[0]
             ).result
-            idx_next = memref.LoadOp(temp_indices.result, [next_idx]).result
+            position = arith.SelectOp(
+                chosen, candidate_index, select.inner_iter_args[1]
+            ).result
+            scf.YieldOp([value, position])
+        output_coordinates = list(coordinates)
+        if rank and not keepdim:
+            output_coordinates.pop(dim)
+        memref.StoreOp(select.results[0], values_mem, output_coordinates)
+        position = arith.IndexCastOp(i64, select.results[1]).result
+        memref.StoreOp(position, indices_mem, output_coordinates)
 
-            if str(input_dtype).startswith("f"):
-                should_swap = arith.CmpFOp(
-                    arith.CmpFPredicate.OGT, val_curr, val_next
-                )
-            else:
-                should_swap = arith.CmpIOp(
-                    arith.CmpIPredicate.sgt, val_curr, val_next
-                )
-
-            if_op = scf.IfOp(should_swap, has_else=False)
-            with ir.InsertionPoint(if_op.then_block):
-                memref.StoreOp(
-                    val_next,
-                    input_memref,
-                    [compare_loop.induction_variable],
-                )
-                memref.StoreOp(val_curr, input_memref, [next_idx])
-                memref.StoreOp(
-                    idx_next,
-                    temp_indices.result,
-                    [compare_loop.induction_variable],
-                )
-                memref.StoreOp(idx_curr, temp_indices.result, [next_idx])
+    def visit(depth, coordinates):
+        if depth == rank:
+            visit_axis(coordinates)
+        elif depth == dim:
+            visit(depth + 1, coordinates + [c0])
+        else:
+            upper = arith.ConstantOp(index_type, shape[depth]).result
+            loop = scf.ForOp(c0, upper, c1)
+            with ir.InsertionPoint(loop.body):
+                visit(depth + 1, coordinates + [loop.induction_variable])
                 scf.YieldOp([])
 
-            scf.YieldOp(compare_loop.inner_iter_args)
-        scf.YieldOp(pass_loop.inner_iter_args)
-
-    kth_index = arith.ConstantOp(
-        ir.IndexType.get(), ir.IntegerAttr.get(ir.IndexType.get(), k - 1)
-    )
-    kth_value = memref.LoadOp(input_memref, [kth_index.result]).result
-    kth_pos = memref.LoadOp(temp_indices.result, [kth_index.result]).result
-
-    if values_shape:
-        out_index = arith.ConstantOp(
-            ir.IndexType.get(), ir.IntegerAttr.get(ir.IndexType.get(), 0)
-        )
-        memref.StoreOp(kth_value, values_memref.result, [out_index.result])
-        memref.StoreOp(kth_pos, indices_memref.result, [out_index.result])
-    else:
-        memref.StoreOp(kth_value, values_memref.result, [])
-        memref.StoreOp(kth_pos, indices_memref.result, [])
-
+    visit(0, [])
     values = bufferization.ToTensorOp(
-        values_type, values_memref.result, restrict=True
+        ir.RankedTensorType.get(output_shape, dtype), values_mem, restrict=True
     )
     indices = bufferization.ToTensorOp(
-        indices_type, indices_memref.result, restrict=True
+        ir.RankedTensorType.get(output_shape, i64), indices_mem, restrict=True
     )
-
     return values, indices
 
 
@@ -8836,8 +8955,6 @@ def searchsorted_op(
     side = kwargs.get("side", None)
     sorter = kwargs.get("sorter", None)
 
-    if sorter is not None:
-        raise NotImplementedError("searchsorted sorter is not supported")
     if side is not None:
         if side not in ("left", "right"):
             raise NotImplementedError(
@@ -8891,6 +9008,24 @@ def searchsorted_op(
     )
     sorted_memref = bufferization.ToBufferOp(sorted_memref_type, sorted_seq)
 
+    sorter_memref = None
+    if sorter is not None:
+        sorter = symbol_table.get((str(sorter), 0), sorter)
+        if not hasattr(sorter, "type"):
+            raise NotImplementedError("searchsorted sorter must be a tensor")
+        sorter_type = ir.RankedTensorType(sorter.type)
+        if list(sorter_type.shape) != list(sorted_seq_type.shape):
+            raise ValueError("searchsorted sorter must match sequence shape")
+        if (
+            not isinstance(sorter_type.element_type, ir.IntegerType)
+            or ir.IntegerType(sorter_type.element_type).width != 64
+        ):
+            raise ValueError("searchsorted sorter must have int64 dtype")
+        sorter_memref = bufferization.ToBufferOp(
+            ir.MemRefType.get(sorter_type.shape, sorter_type.element_type),
+            sorter,
+        ).result
+
     values_memref_type = ir.MemRefType.get(values_shape, sorted_elem_type)
     values_memref = bufferization.ToBufferOp(values_memref_type, values)
 
@@ -8939,12 +9074,27 @@ def searchsorted_op(
             lo_val, hi_val = after_block.arguments
             mid_sum = arith.AddIOp(lo_val, hi_val).result
             mid = arith.DivSIOp(mid_sum, c2.result).result
-            mid_val = memref.LoadOp(sorted_memref, [mid]).result
+            source_index = mid
+            if sorter_memref is not None:
+                source_index = arith.IndexCastOp(
+                    index_type, memref.LoadOp(sorter_memref, [mid]).result
+                ).result
+                nonnegative = arith.CmpIOp(
+                    arith.CmpIPredicate.sge, source_index, c0.result
+                ).result
+                below_length = arith.CmpIOp(
+                    arith.CmpIPredicate.slt, source_index, seq_len
+                ).result
+                cf.AssertOp(
+                    arith.AndIOp(nonnegative, below_length).result,
+                    "searchsorted sorter index out of range",
+                )
+            mid_val = memref.LoadOp(sorted_memref, [source_index]).result
             if is_float:
                 pred = (
-                    arith.CmpFPredicate.OLE
+                    arith.CmpFPredicate.ULE
                     if right
-                    else arith.CmpFPredicate.OLT
+                    else arith.CmpFPredicate.ULT
                 )
                 cmp = arith.CmpFOp(pred, mid_val, val).result
             else:
@@ -12086,69 +12236,108 @@ def cholesky_solve_op(node, symbol_table):
 
 
 def cholesky_inverse_op(node, symbol_table):
-    chol_tensor = symbol_table.get((str(node.args[0]), 0))
-    upper = bool(node.args[1]) if len(node.args) > 1 else False
-
-    chol_type = ir.RankedTensorType(chol_tensor.type)
-    shape = [int(v) for v in chol_type.shape]
-    if len(shape) != 2 or shape[0] != shape[1]:
-        raise NotImplementedError("cholesky_inverse currently supports rank-2")
-    n = shape[0]
-    elem_type = chol_type.element_type
-
-    id_mem = memref.AllocOp(ir.MemRefType.get(shape, elem_type), [], []).result
-    zero_f = arith.ConstantOp(
-        elem_type, ir.FloatAttr.get(elem_type, 0.0)
-    ).result
-    one_f = arith.ConstantOp(elem_type, ir.FloatAttr.get(elem_type, 1.0)).result
-    linalg.fill(zero_f, outs=[id_mem])
-
-    c0 = arith.ConstantOp(ir.IndexType.get(), 0).result
-    c1 = arith.ConstantOp(ir.IndexType.get(), 1).result
-    n_bound = arith.ConstantOp(ir.IndexType.get(), n).result
-
-    i_loop = scf.ForOp(c0, n_bound, c1)
-    with ir.InsertionPoint(i_loop.body):
-        i = i_loop.induction_variable
-        memref.StoreOp(one_f, id_mem, [i, i])
-        scf.YieldOp([])
-
-    identity = bufferization.ToTensorOp(
-        ir.RankedTensorType.get(shape, elem_type),
-        id_mem,
-        restrict=True,
-    ).result
-
-    if upper:
-        y = _triangular_solve_core(
-            chol_tensor,
-            identity,
-            upper=True,
-            transpose=True,
-            unitriangular=False,
-        )
-        return _triangular_solve_core(
-            chol_tensor,
-            y,
-            upper=True,
-            transpose=False,
-            unitriangular=False,
-        )
-
-    y = _triangular_solve_core(
-        chol_tensor,
-        identity,
-        upper=False,
-        transpose=False,
-        unitriangular=False,
+    """Invert independent real Cholesky factors over arbitrary static batches."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    upper = (
+        bool(node.args[1])
+        if len(node.args) > 1
+        else bool(node.kwargs.get("upper", False))
     )
-    return _triangular_solve_core(
-        chol_tensor,
-        y,
-        upper=False,
-        transpose=True,
-        unitriangular=False,
-    )
+    source_type = ir.RankedTensorType(source.type)
+    shape = list(source_type.shape)
+    if (
+        len(shape) < 2
+        or shape[-2] != shape[-1]
+        or any(size < 0 for size in shape)
+    ):
+        raise NotImplementedError(
+            "cholesky_inverse requires static square matrices"
+        )
+    dtype = source_type.element_type
+    if not isinstance(dtype, ir.FloatType):
+        raise NotImplementedError(
+            "cholesky_inverse requires real floating input"
+        )
+    n = shape[-1]
+    source_mem = bufferization.ToBufferOp(
+        ir.MemRefType.get(shape, dtype), source
+    ).result
+    temp = memref.AllocOp(ir.MemRefType.get(shape, dtype), [], []).result
+    result = memref.AllocOp(ir.MemRefType.get(shape, dtype), [], []).result
+    index_type = ir.IndexType.get()
+    c0 = arith.ConstantOp(index_type, 0).result
+    c1 = arith.ConstantOp(index_type, 1).result
+    bound = arith.ConstantOp(index_type, n).result
+    last = arith.ConstantOp(index_type, n - 1).result
+    zero = arith.ConstantOp(dtype, ir.FloatAttr.get(dtype, 0.0)).result
+    one = arith.ConstantOp(dtype, ir.FloatAttr.get(dtype, 1.0)).result
+
+    def invert_batch(batch):
+        # L * Y = I, or U^T * Y = I. Read only the specified triangle.
+        rows = scf.ForOp(c0, bound, c1)
+        with ir.InsertionPoint(rows.body):
+            i = rows.induction_variable
+            cols = scf.ForOp(c0, bound, c1)
+            with ir.InsertionPoint(cols.body):
+                col = cols.induction_variable
+                is_diagonal = arith.CmpIOp(
+                    arith.CmpIPredicate.eq, i, col
+                ).result
+                rhs = arith.SelectOp(is_diagonal, one, zero).result
+                dot = scf.ForOp(c0, i, c1, [rhs])
+                with ir.InsertionPoint(dot.body):
+                    j = dot.induction_variable
+                    a_indices = [j, i] if upper else [i, j]
+                    a = memref.LoadOp(source_mem, batch + a_indices).result
+                    y = memref.LoadOp(temp, batch + [j, col]).result
+                    value = arith.SubFOp(
+                        dot.inner_iter_args[0], arith.MulFOp(a, y).result
+                    ).result
+                    scf.YieldOp([value])
+                diagonal = memref.LoadOp(source_mem, batch + [i, i]).result
+                value = arith.DivFOp(dot.result, diagonal).result
+                memref.StoreOp(value, temp, batch + [i, col])
+                scf.YieldOp([])
+            scf.YieldOp([])
+        # L^T * X = Y, or U * X = Y.
+        rows = scf.ForOp(c0, bound, c1)
+        with ir.InsertionPoint(rows.body):
+            i = arith.SubIOp(last, rows.induction_variable).result
+            cols = scf.ForOp(c0, bound, c1)
+            with ir.InsertionPoint(cols.body):
+                col = cols.induction_variable
+                rhs = memref.LoadOp(temp, batch + [i, col]).result
+                start = arith.AddIOp(i, c1).result
+                dot = scf.ForOp(start, bound, c1, [rhs])
+                with ir.InsertionPoint(dot.body):
+                    j = dot.induction_variable
+                    a_indices = [i, j] if upper else [j, i]
+                    a = memref.LoadOp(source_mem, batch + a_indices).result
+                    x = memref.LoadOp(result, batch + [j, col]).result
+                    value = arith.SubFOp(
+                        dot.inner_iter_args[0], arith.MulFOp(a, x).result
+                    ).result
+                    scf.YieldOp([value])
+                diagonal = memref.LoadOp(source_mem, batch + [i, i]).result
+                value = arith.DivFOp(dot.result, diagonal).result
+                memref.StoreOp(value, result, batch + [i, col])
+                scf.YieldOp([])
+            scf.YieldOp([])
+
+    def visit(depth, batch):
+        if depth == len(shape) - 2:
+            invert_batch(batch)
+        else:
+            size = arith.ConstantOp(index_type, shape[depth]).result
+            loop = scf.ForOp(c0, size, c1)
+            with ir.InsertionPoint(loop.body):
+                visit(depth + 1, batch + [loop.induction_variable])
+                scf.YieldOp([])
+
+    visit(0, [])
+    return bufferization.ToTensorOp(
+        ir.RankedTensorType.get(shape, dtype), result, restrict=True
+    ).result
 
 
 def _lu_factor_core(a_tensor: ir.Value):
@@ -12913,6 +13102,7 @@ ops_registry = {
     "LowMemoryMaxPoolOffsetsToIndicesOp": low_memory_max_pool_offsets_to_indices_op,
     "FractionalMaxPool2dOp": fractional_max_pool2d_op,
     "MaxPool3dOp": max_pool3d_op,
+    "AdaptiveMaxPool3dOp": adaptive_max_pool3d_op,
     "AvgPool3dOp": avg_pool3d_op,
     "GridSampler3dOp": grid_sampler_3d_op,
     "HistcOp": histc_op,
