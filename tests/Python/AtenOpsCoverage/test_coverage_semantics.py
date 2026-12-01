@@ -1,0 +1,383 @@
+# RUN: %PYTHON %s
+"""Regressions for false coverage credit; no torch, Buddy or native build needed.
+
+Extract the actual runner definitions by AST so these orchestration/contract
+regressions can also run before native dependencies are built. Tensor arithmetic
+remains covered by the separate JIT tests; these fakes test the output contract.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import dataclasses
+import os
+import tempfile
+import traceback
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from coverage_reporting import (
+    RESULT_SCHEMA_VERSION,
+    apply_comparison_policy,
+    comparison_policy,
+    evaluate_records,
+    prepare_result_file,
+    validate_catalog_entries,
+)
+
+
+class Tensor:
+    def __init__(self, values, shape=(1,), dtype="f32"):
+        self.values, self.shape, self.dtype = values, shape, dtype
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+
+def assert_metadata(expected, actual):
+    if expected.shape != actual.shape or expected.dtype != actual.dtype:
+        raise AssertionError("Tensor shape or dtype mismatch")
+
+
+def assert_value(expected, actual):
+    if isinstance(expected, Tensor):
+        expected, actual = expected.values, actual.values
+    if expected != actual:
+        raise AssertionError("Value mismatch")
+
+
+def extract_runner():
+    names = {
+        "Result",
+        "_BackendImportFailure",
+        "_is_backend_failure",
+        "_backend_import_boundary",
+        "check_graph_failures",
+        "_import_graphs",
+        "_import_graphs_impl",
+        "run_aten_op",
+        "_compare_output_items",
+        "_run_metadata_scalar_semantic_check",
+        "_scalar_value_equal",
+    }
+    tree = ast.parse(
+        Path(__file__)
+        .with_name("aten_coverage_runner.py")
+        .read_text(encoding="utf-8")
+    )
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        and node.name in names
+    ]
+    module = types.ModuleType("coverage_contract_probe")
+    module.__dict__.update(
+        {
+            "__name__": __name__,
+            "dataclass": dataclasses.dataclass,
+            "RESULT_SCHEMA_VERSION": RESULT_SCHEMA_VERSION,
+            "comparison_policy": comparison_policy,
+            "traceback": traceback,
+            "contextmanager": contextlib.contextmanager,
+            "RestartAnalysis": type("RestartAnalysis", (RuntimeError,), {}),
+            "torch": types.SimpleNamespace(
+                Tensor=Tensor,
+                manual_seed=lambda _: None,
+                nn=types.SimpleNamespace(Module=object),
+            ),
+            "_assert_tensor_metadata_equal": assert_metadata,
+            "_assert_tensor_close": assert_value,
+            "_assert_scalar_close": assert_value,
+            "_align_tensor_outputs_by_meta": lambda expected, actual: None,
+            "clone_inputs": lambda values: values,
+            "_maybe_capture_dynamic_output_shape_ops": lambda name: (
+                contextlib.nullcontext()
+            ),
+        }
+    )
+    body = [
+        ast.ImportFrom(
+            module="__future__", names=[ast.alias(name="annotations")], level=0
+        ),
+        *nodes,
+    ]
+    exec(
+        compile(
+            ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
+            __file__,
+            "exec",
+        ),
+        module.__dict__,
+    )
+    return module
+
+
+class CoverageContractTests(unittest.TestCase):
+    def setUp(self):
+        self.environment = patch.dict(os.environ)
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        apply_comparison_policy("strict")
+        self.runner = extract_runner()
+
+    def compare(self, expected, actual, metadata_only=False):
+        return self.runner._compare_output_items(
+            "probe.default", expected, actual, metadata_only=metadata_only
+        )
+
+    def test_extra_missing_and_empty_outputs_fail(self):
+        for expected, actual in (
+            ([], []),
+            ([], [("int", 1)]),
+            ([("int", 1)], []),
+            ([("int", 1)], [("int", 1), ("int", 999)]),
+        ):
+            with self.subTest(expected=expected, actual=actual):
+                self.assertEqual(self.compare(expected, actual).status, "fail")
+
+    def test_order_shape_dtype_and_values_are_observable(self):
+        expected = [("tensor", Tensor([1])), ("tensor", Tensor([2]))]
+        bad = [
+            list(reversed(expected)),
+            [("tensor", Tensor([1], shape=())), expected[1]],
+            [("tensor", Tensor([1], dtype="f64")), expected[1]],
+            [("tensor", Tensor([9])), expected[1]],
+        ]
+        self.assertIsNone(self.compare(expected, expected))
+        for actual in bad:
+            with self.subTest(actual=actual):
+                self.assertEqual(self.compare(expected, actual).status, "fail")
+
+    def test_legacy_output_truncation_requires_explicit_opt_in(self):
+        apply_comparison_policy("legacy")
+        self.assertIsNone(
+            self.compare([("int", 1)], [("int", 1), ("int", 999)])
+        )
+        result = self.runner.Result.passed(
+            "probe.default", evidence_kind="jit_reference_value_comparison"
+        )
+        self.assertEqual(result.comparison, "legacy")
+        summary, code = evaluate_records(
+            [dataclasses.asdict(result)], [result.name], 100
+        )
+        self.assertEqual(summary["strict_jit_value_pass"], 0)
+        self.assertEqual(code, 1)
+
+    def test_metadata_values_can_differ_but_remain_weak_evidence(self):
+        self.assertIsNone(
+            self.compare(
+                [("tensor", Tensor([1]))], [("tensor", Tensor([9]))], True
+            )
+        )
+        result = self.runner.Result.passed(
+            "probe.default",
+            evidence_kind="jit_metadata_and_limited_semantics_only",
+        )
+        self.assertEqual(
+            evaluate_records([dataclasses.asdict(result)], [result.name], 100)[
+                1
+            ],
+            1,
+        )
+
+    def test_graph_backend_error_is_fail_even_with_graphbreak_or_template(self):
+        backend = type("BackendCompilerFailed", (RuntimeError,), {})
+        original = backend("missing compiler mapping")
+        wrapper = RuntimeError("wrapped")
+        wrapper.__cause__ = original
+        self.runner._resolve_aten_op = lambda entry: types.SimpleNamespace(
+            _schema=object()
+        )
+        self.runner._get_inputs_for_op = lambda *args: ([], {})
+        self.runner.get_skip_reason = lambda _: ""
+        self.runner._reset_graph_break_reasons = lambda: ["graphbreak"]
+        self.runner._graph_break_count = lambda _: 1
+        self.runner._classify_import_exception = lambda *args: "template"
+
+        def fail_import(*args, **kwargs):
+            raise wrapper
+
+        self.runner._import_graphs = fail_import
+        result = self.runner.run_aten_op(
+            "probe.default", {"op": "probe"}, object(), {}
+        )
+        self.assertEqual(result.status, "fail")
+        self.assertTrue(result.reason.startswith("import_backend:"))
+
+    def test_export_backend_failure_does_not_fall_back(self):
+        backend = type("BackendCompilerFailed", (RuntimeError,), {})
+
+        class Compiler:
+            fallback_called = False
+
+            def importer_by_export(self, *args):
+                raise backend("backend failed after export")
+
+            def importer(self, *args, **kwargs):
+                self.fallback_called = True
+                return []
+
+        compiler = Compiler()
+        with self.assertRaises(backend):
+            self.runner._import_graphs(
+                lambda: None, [], {}, None, compiler, prefer_export=True
+            )
+        self.assertFalse(compiler.fallback_called)
+
+    def test_direct_compile_callback_error_is_not_a_capture_skip(self):
+        class Compiler:
+            fallback_called = False
+
+            def _compile_fx(self, *args):
+                raise KeyError("missing direct-export mapping")
+
+            def importer_by_export(self, *args):
+                return self._compile_fx()
+
+            def importer(self, *args, **kwargs):
+                self.fallback_called = True
+                return []
+
+        compiler = Compiler()
+        with self.assertRaises(self.runner._BackendImportFailure):
+            self.runner._import_graphs(
+                lambda: None, [], {}, None, compiler, prefer_export=True
+            )
+        self.assertFalse(compiler.fallback_called)
+        self.assertNotIn("_compile_fx", compiler.__dict__)
+
+    def test_backend_boundary_preserves_dynamo_restart(self):
+        restart_cls = self.runner.RestartAnalysis
+        restart = restart_cls("retrace")
+
+        class Compiler:
+            def _compile_fx(self):
+                raise restart
+
+        compiler = Compiler()
+        with (
+            self.runner._backend_import_boundary(compiler),
+            self.assertRaises(restart_cls) as outcome,
+        ):
+            compiler._compile_fx()
+        self.assertIs(outcome.exception, restart)
+        self.assertNotIn("_compile_fx", compiler.__dict__)
+
+    def test_known_graph_failure_keeps_its_status_and_rejects_new_reasons(self):
+        known = {
+            "probe.default": "_BackendImportFailure: KeyError:'probe.default'"
+        }
+        reason = (
+            "import_backend:BackendCompilerFailed:context\n"
+            + known["probe.default"]
+        )
+        failure = self.runner.Result.fail("probe.default", reason)
+        with patch("builtins.print"):
+            self.runner.check_graph_failures([failure], known)
+        self.assertEqual(failure.status, "fail")
+        for unexpected in (
+            self.runner.Result.fail("another.default", reason),
+            self.runner.Result.fail(
+                "probe.default", reason.replace("KeyError", "RuntimeError")
+            ),
+        ):
+            with self.assertRaisesRegex(
+                AssertionError, "Unexpected graph failures"
+            ):
+                self.runner.check_graph_failures([unexpected], known)
+
+    def test_actual_scalar_semantics_path_is_labeled_eager_only(self):
+        self.runner.METADATA_SCALAR_SEMANTIC_OPS = {"numel.default"}
+        self.runner._metadata_scalar_expected_value = lambda *args: 3
+        result = self.runner._run_metadata_scalar_semantic_check(
+            "numel.default", lambda: 3, [], {}
+        )
+        self.assertEqual(result.status, "pass")
+        self.assertEqual(result.evidence_kind, "pytorch_metadata_scalar_only")
+
+    def test_old_eager_and_metadata_passes_cannot_pass_numeric_gate(self):
+        records = [
+            {"name": "old", "status": "pass", "reason": ""},
+            {
+                "name": "scalar",
+                "status": "pass",
+                "schema_version": 2,
+                "comparison": "strict",
+                "evidence_kind": "pytorch_metadata_scalar_only",
+            },
+            {
+                "name": "metadata",
+                "status": "pass",
+                "schema_version": 2,
+                "comparison": "strict",
+                "evidence_kind": "jit_metadata_and_limited_semantics_only",
+            },
+        ]
+        summary, code = evaluate_records(
+            records, [r["name"] for r in records], 100
+        )
+        self.assertEqual(summary["strict_jit_value_pass"], 0)
+        self.assertEqual(code, 1)
+
+    def test_overload_gate_keeps_skip_and_fail_in_denominator(self):
+        one = {
+            "name": "op.Tensor",
+            "status": "pass",
+            "schema_version": 2,
+            "comparison": "strict",
+            "evidence_kind": "jit_reference_value_comparison",
+        }
+        records = [one, {"name": "op.out", "status": "skip"}]
+        summary, code = evaluate_records(records, ["op.Tensor", "op.out"], 100)
+        self.assertEqual(summary["strict_jit_value_percent"], 50)
+        self.assertEqual(code, 1)
+        records[1]["status"] = "fail"
+        self.assertEqual(
+            evaluate_records(records, ["op.Tensor", "op.out"])[1], 1
+        )
+
+    def test_duplicate_missing_and_extra_records_reject_gate(self):
+        record = {
+            "name": "a",
+            "status": "pass",
+            "schema_version": 2,
+            "comparison": "strict",
+            "evidence_kind": "jit_reference_value_comparison",
+        }
+        for rows, expected in (
+            ([record, record], ["a"]),
+            ([record], ["a", "b"]),
+            ([record], ["b"]),
+        ):
+            summary, code = evaluate_records(rows, expected, 100)
+            self.assertIsNone(summary["strict_jit_value_percent"])
+            self.assertEqual(code, 1)
+
+    def test_catalog_duplicates_are_not_silently_deduplicated(self):
+        row = {"op": "probe", "overload": "default"}
+        with self.assertRaisesRegex(ValueError, "Duplicate catalog"):
+            validate_catalog_entries([row, row])
+
+    def test_resume_rejects_unbound_and_changed_result_manifests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "results.jsonl"
+            output.write_text("old results\n")
+            with self.assertRaisesRegex(RuntimeError, "no v2 manifest"):
+                prepare_result_file(output, {"comparison": "strict"})
+            prepare_result_file(output, {"comparison": "strict"}, fresh=True)
+            output.write_text("new results\n")
+            prepare_result_file(output, {"comparison": "strict"})
+            with self.assertRaisesRegex(RuntimeError, "manifest mismatch"):
+                prepare_result_file(output, {"comparison": "legacy"})
+            self.assertEqual(output.read_text(), "new results\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

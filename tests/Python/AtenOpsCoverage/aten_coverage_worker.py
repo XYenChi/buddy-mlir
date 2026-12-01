@@ -44,7 +44,10 @@ def main() -> int:
     name = sys.argv[1]
     _bootstrap_pythonpath()
 
+    from dataclasses import asdict
+
     import aten_coverage_runner as R
+    from coverage_reporting import result_record
 
     cov_map = R.load_coverage_map(THIS_DIR / "aten_coverage_catalog.json")
     entry = cov_map.get(name) or {
@@ -55,7 +58,7 @@ def main() -> int:
     compiler = R._make_compiler()
     try:
         res = R.run_aten_coverage_numeric(name, entry, compiler, {})
-        rec = {"name": res.name, "status": res.status, "reason": res.reason}
+        rec = asdict(res)
     except SystemExit:
         raise
     except BaseException as e:
@@ -65,8 +68,9 @@ def main() -> int:
             "status": "fail",
             "reason": f"worker_exc:{type(e).__name__}:{e}",
         }
+    rec = result_record(rec)
     print(json.dumps(rec), flush=True)
-    return 0
+    return int(rec["status"] == "fail")
 
 
 if __name__ == "__main__":

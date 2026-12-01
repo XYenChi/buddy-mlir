@@ -15,12 +15,18 @@ from __future__ import annotations
 import json
 import re
 import traceback
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any
 
 import torch
+from coverage_reporting import (
+    RESULT_SCHEMA_VERSION,
+    comparison_policy,
+    validate_catalog_entries,
+)
 
 try:
     import torch._inductor.lowering  # noqa: F401
@@ -29,11 +35,10 @@ except Exception:
     # Inductor decompositions may access it via `torch._inductor.lowering`, so we
     # import the submodule explicitly to avoid runtime AttributeError.
     pass
-from torch._inductor.decomposition import decompositions as inductor_decomp
-
 from buddy.compiler.frontend import DynamoCompiler
 from buddy.compiler.ops import tosa
-
+from torch._dynamo.exc import RestartAnalysis
+from torch._inductor.decomposition import decompositions as inductor_decomp
 
 THIS_DIR = Path(__file__).resolve().parent
 DEFAULT_COVERAGE_JSON = THIS_DIR / "aten_coverage_catalog.json"
@@ -201,9 +206,9 @@ METADATA_SCALAR_SEMANTIC_OPS = {
     "sym_stride.default",
     "sym_stride.int",
 }
-CoverageEntry = Dict[str, Any]
-Args = List[Any]
-Kwargs = Dict[str, Any]
+CoverageEntry = dict[str, Any]
+Args = list[Any]
+Kwargs = dict[str, Any]
 
 _MISSING = object()
 _FIXED_LIST_RE = re.compile(r"(int|symint|float|double|bool)\[(\d+)\]")
@@ -254,18 +259,38 @@ class Result:
     name: str
     status: str  # pass | skip | fail
     reason: str = ""
+    evidence_kind: str = "unclassified"
+    comparison: str = "strict"
+    schema_version: int = RESULT_SCHEMA_VERSION
 
     @classmethod
-    def passed(cls, name: str) -> "Result":
-        return cls(name=name, status="pass")
+    def passed(
+        cls, name: str, *, evidence_kind: str = "unclassified"
+    ) -> Result:
+        return cls(
+            name=name,
+            status="pass",
+            evidence_kind=evidence_kind,
+            comparison=comparison_policy(),
+        )
 
     @classmethod
-    def skip(cls, name: str, reason: str) -> "Result":
-        return cls(name=name, status="skip", reason=reason)
+    def skip(cls, name: str, reason: str) -> Result:
+        return cls(
+            name=name,
+            status="skip",
+            reason=reason,
+            comparison=comparison_policy(),
+        )
 
     @classmethod
-    def fail(cls, name: str, reason: str) -> "Result":
-        return cls(name=name, status="fail", reason=reason)
+    def fail(cls, name: str, reason: str) -> Result:
+        return cls(
+            name=name,
+            status="fail",
+            reason=reason,
+            comparison=comparison_policy(),
+        )
 
 
 @dataclass(frozen=True)
@@ -275,7 +300,7 @@ class BatchStats:
     skip: int
 
     @classmethod
-    def from_results(cls, results: Iterable[Result]) -> "BatchStats":
+    def from_results(cls, results: Iterable[Result]) -> BatchStats:
         passed = sum(1 for r in results if r.status == "pass")
         fail = sum(1 for r in results if r.status == "fail")
         skip = sum(1 for r in results if r.status == "skip")
@@ -299,10 +324,11 @@ def _resolve_coverage_path(path: Path | str) -> Path:
 
 def load_coverage_map(
     path: Path | str = DEFAULT_COVERAGE_JSON,
-) -> Dict[str, CoverageEntry]:
+) -> dict[str, CoverageEntry]:
     resolved = _resolve_coverage_path(path)
     with resolved.open("r", encoding="utf-8") as f:
         entries = json.load(f)
+    validate_catalog_entries(entries)
     return {f"{e['op']}.{e['overload']}": e for e in entries}
 
 
@@ -502,7 +528,7 @@ def _infer_arg_value(
 
 def build_inputs(
     schema: torch._C.FunctionSchema,
-) -> Tuple[bool, str, Args, Kwargs]:
+) -> tuple[bool, str, Args, Kwargs]:
     args: Args = []
     kwargs: Kwargs = {}
     for arg in schema.arguments:
@@ -583,7 +609,7 @@ def _normalize_shift_operand(value: Any) -> Any:
     return value
 
 
-def _contiguous_strides_for_size(size: List[int]) -> List[int]:
+def _contiguous_strides_for_size(size: list[int]) -> list[int]:
     if not size:
         return []
     strides = [1] * len(size)
@@ -595,8 +621,8 @@ def _contiguous_strides_for_size(size: List[int]) -> List[int]:
 def _normalize_numeric_runtime_inputs(
     base_op: str,
     args: Sequence[Any],
-    kwargs: Dict[str, Any],
-) -> Tuple[Args, Kwargs]:
+    kwargs: dict[str, Any],
+) -> tuple[Args, Kwargs]:
     normalized_args: Args = list(args)
     normalized_kwargs: Kwargs = dict(kwargs)
 
@@ -626,7 +652,7 @@ def _normalize_numeric_runtime_inputs(
 
 def _priority_numeric_template(
     name: str,
-) -> Tuple[Args, Kwargs] | None:
+) -> tuple[Args, Kwargs] | None:
     if name not in NUMERIC_PRIORITY_TEMPLATE_OVERLOADS:
         return None
 
@@ -816,7 +842,7 @@ def _priority_numeric_template(
 
 def _import_exception_numeric_template(
     name: str,
-) -> Tuple[Args, Kwargs] | None:
+) -> tuple[Args, Kwargs] | None:
     def spd() -> torch.Tensor:
         return torch.tensor([[4.0, 1.0], [1.0, 3.0]], dtype=torch.float32)
 
@@ -1430,8 +1456,8 @@ def _import_exception_numeric_template(
 def _get_inputs_for_op(
     name: str,
     schema: torch._C.FunctionSchema,
-    templates: Dict[str, Any],
-) -> Result | Tuple[Args, Kwargs]:
+    templates: dict[str, Any],
+) -> Result | tuple[Args, Kwargs]:
     if name in templates:
         try:
             args, kwargs = templates[name]()
@@ -1489,7 +1515,7 @@ def _is_non_overlapping_and_dense_semantic(x: torch.Tensor) -> bool:
 def _metadata_scalar_expected_value(
     name: str,
     args: Sequence[Any],
-    kwargs: Dict[str, Any],
+    kwargs: dict[str, Any],
 ) -> Any:
     x = args[0]
     if name in ("dense_dim.default", "dim.default"):
@@ -1513,7 +1539,7 @@ def _metadata_scalar_expected_value(
     if name == "is_coalesced.default":
         return bool(x.is_coalesced())
     if name == "is_contiguous.default":
-        memory_format = kwargs.get("memory_format", None)
+        memory_format = kwargs.get("memory_format")
         if memory_format is None:
             return bool(x.is_contiguous())
         return bool(x.is_contiguous(memory_format=memory_format))
@@ -1530,7 +1556,7 @@ def _run_metadata_scalar_semantic_check(
     name: str,
     op: Any,
     args: Sequence[Any],
-    kwargs: Dict[str, Any],
+    kwargs: dict[str, Any],
 ) -> Result | None:
     if name not in METADATA_SCALAR_SEMANTIC_OPS:
         return None
@@ -1541,14 +1567,85 @@ def _run_metadata_scalar_semantic_check(
         return Result.fail(name, f"metadata_scalar:{type(e).__name__}:{e}")
 
     if _scalar_value_equal(expected, actual):
-        return Result.passed(name)
+        return Result.passed(name, evidence_kind="pytorch_metadata_scalar_only")
     return Result.fail(
         name,
         f"metadata_scalar:mismatch expected={expected!r} actual={actual!r}",
     )
 
 
+class _BackendImportFailure(RuntimeError):
+    """An exception raised inside Buddy's compile callback, before wrapping."""
+
+
+def _is_backend_failure(error: BaseException) -> bool:
+    """Keep backend failures distinct from an uncapturable PyTorch frontend.
+
+    Inspect the exception chain rather than traceback text; wrapper exceptions
+    and template/graph-break diagnostics must not hide a compiler failure.
+    """
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if any(
+            cls.__name__
+            in ("BackendCompilerFailed", "MLIRError", "_BackendImportFailure")
+            for cls in type(current).__mro__
+        ):
+            return True
+        for attr in ("__cause__", "__context__", "inner_exception", "orig_exc"):
+            nested = getattr(current, attr, None)
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+    return False
+
+
+@contextmanager
+def _backend_import_boundary(compiler):
+    # importer_by_export may call Buddy directly and expose a bare KeyError or
+    # NotImplementedError. Label errors at the actual backend callback boundary
+    # so they cannot be mistaken for a capture/template skip.
+    original = getattr(compiler, "_compile_fx", None)
+    if original is None:
+        yield
+        return
+    had_override = "_compile_fx" in getattr(compiler, "__dict__", {})
+
+    def checked_compile_fx(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        except RestartAnalysis:
+            # Dynamo must catch its own retrace signal before reporting errors.
+            raise
+        except Exception as error:
+            raise _BackendImportFailure(
+                f"{type(error).__name__}:{error}"
+            ) from error
+
+    compiler._compile_fx = checked_compile_fx
+    try:
+        yield
+    finally:
+        if had_override:
+            compiler._compile_fx = original
+        else:
+            del compiler._compile_fx
+
+
 def _import_graphs(
+    func, args, kwargs, schema, compiler, *, prefer_export=False
+):
+    with _backend_import_boundary(compiler):
+        return _import_graphs_impl(
+            func, args, kwargs, schema, compiler, prefer_export=prefer_export
+        )
+
+
+def _import_graphs_impl(
     func: Any,
     args: Args,
     kwargs: Kwargs,
@@ -1556,8 +1653,8 @@ def _import_graphs(
     compiler: DynamoCompiler,
     *,
     prefer_export: bool = False,
-) -> Tuple[List[Any], Kwargs, str]:
-    graphs: List[Any] = []
+) -> tuple[list[Any], Kwargs, str]:
+    graphs: list[Any] = []
     if (
         prefer_export
         and not kwargs
@@ -1572,7 +1669,11 @@ def _import_graphs(
             graphs = compiler.importer_by_export(
                 _OpModule(), *clone_inputs(args)
             )
-        except Exception:
+        except Exception as error:
+            # An export/capture failure can use the Dynamo route, but a backend
+            # compile failure must retain its failed status and diagnostics.
+            if _is_backend_failure(error):
+                raise
             graphs = compiler.importer(
                 func, *clone_inputs(args), **clone_inputs(kwargs)
             )
@@ -1588,7 +1689,7 @@ def _import_graphs(
     return [], kwargs, "import_empty"
 
 
-def _reset_graph_break_reasons() -> List[Any] | None:
+def _reset_graph_break_reasons() -> list[Any] | None:
     reasons = getattr(torch._dynamo, "graph_break_reasons", None)
     if isinstance(reasons, list):
         reasons.clear()
@@ -1596,7 +1697,7 @@ def _reset_graph_break_reasons() -> List[Any] | None:
     return None
 
 
-def _graph_break_count(reasons: List[Any] | None) -> int:
+def _graph_break_count(reasons: list[Any] | None) -> int:
     if not reasons:
         return 0
     return len(reasons)
@@ -1633,7 +1734,7 @@ def run_aten_op(
     name: str,
     entry: CoverageEntry,
     dynamo_compiler: DynamoCompiler,
-    templates: Dict[str, Any],
+    templates: dict[str, Any],
 ) -> Result:
     op_name = entry.get("op") or name.split(".")[0]
     if isinstance(op_name, str) and "backward" in op_name:
@@ -1670,6 +1771,8 @@ def run_aten_op(
                 dynamo_compiler,
             )
     except Exception as e:
+        if _is_backend_failure(e):
+            return Result.fail(name, f"import_backend:{type(e).__name__}:{e}")
         tb = traceback.format_exc()
         classified = _classify_import_exception(tb, name)
         if classified:
@@ -1705,13 +1808,13 @@ def run_aten_op(
 
     if getattr(graph, "_imported_module", None) is None:
         return Result.fail(name, "convert:empty_mlir")
-    return Result.passed(name)
+    return Result.passed(name, evidence_kind="graph_import_and_lowering_only")
 
 
-FlatOutputItem = Tuple[str, Any]  # ("tensor"|"float"|"int"|"bool", value)
+FlatOutputItem = tuple[str, Any]  # ("tensor"|"float"|"int"|"bool", value)
 
 
-def _flatten_outputs(obj: Any) -> Tuple[bool, str, List[FlatOutputItem]]:
+def _flatten_outputs(obj: Any) -> tuple[bool, str, list[FlatOutputItem]]:
     if isinstance(obj, torch.Tensor):
         return True, "", [("tensor", obj)]
     if isinstance(obj, bool):
@@ -1723,7 +1826,7 @@ def _flatten_outputs(obj: Any) -> Tuple[bool, str, List[FlatOutputItem]]:
     if isinstance(obj, complex):
         return True, "", [("complex", obj)]
     if isinstance(obj, (list, tuple)):
-        out: List[FlatOutputItem] = []
+        out: list[FlatOutputItem] = []
         for item in obj:
             ok, msg, items = _flatten_outputs(item)
             if not ok:
@@ -1736,9 +1839,9 @@ def _flatten_outputs(obj: Any) -> Tuple[bool, str, List[FlatOutputItem]]:
 
 
 def _align_tensor_outputs_by_meta(
-    expected_items: List[FlatOutputItem],
-    actual_items: List[FlatOutputItem],
-) -> List[FlatOutputItem] | None:
+    expected_items: list[FlatOutputItem],
+    actual_items: list[FlatOutputItem],
+) -> list[FlatOutputItem] | None:
     if not expected_items or not actual_items:
         return None
     if not all(
@@ -1752,11 +1855,11 @@ def _align_tensor_outputs_by_meta(
     ):
         return None
 
-    candidates: List[List[int]] = []
+    candidates: list[list[int]] = []
     for _, expected_tensor in expected_items:
         expected_shape = tuple(expected_tensor.shape)
         expected_dtype = expected_tensor.dtype
-        idxs: List[int] = []
+        idxs: list[int] = []
         for idx, (_, actual_tensor) in enumerate(actual_items):
             if tuple(actual_tensor.shape) != expected_shape:
                 continue
@@ -1768,7 +1871,7 @@ def _align_tensor_outputs_by_meta(
         candidates.append(idxs)
 
     used: set[int] = set()
-    chosen: List[int] = []
+    chosen: list[int] = []
 
     def _dfs(pos: int) -> bool:
         if pos == len(expected_items):
@@ -1794,7 +1897,7 @@ def _align_tensor_outputs_by_meta(
         return [actual_items[idx] for idx in chosen]
 
     used.clear()
-    aligned: List[FlatOutputItem] = []
+    aligned: list[FlatOutputItem] = []
     for idxs in candidates:
         picked = next((idx for idx in idxs if idx not in used), -1)
         if picked < 0:
@@ -1804,7 +1907,7 @@ def _align_tensor_outputs_by_meta(
     return aligned
 
 
-def _dtype_tolerances(dtype: torch.dtype) -> Tuple[float, float]:
+def _dtype_tolerances(dtype: torch.dtype) -> tuple[float, float]:
     if dtype in (torch.float16, torch.bfloat16):
         return 1e-2, 1e-2
     if dtype == torch.float64:
@@ -1934,11 +2037,43 @@ def _is_metadata_only_op(name: str, entry: CoverageEntry) -> bool:
 
 def _compare_output_items(
     name: str,
-    expected_items: List[FlatOutputItem],
-    actual_items: List[FlatOutputItem],
+    expected_items: list[FlatOutputItem],
+    actual_items: list[FlatOutputItem],
     *,
     metadata_only: bool,
 ) -> Result | None:
+    if comparison_policy() == "strict":
+        if not expected_items or len(actual_items) != len(expected_items):
+            return Result.fail(
+                name,
+                f"output:arity_mismatch_or_empty expected={len(expected_items)} actual={len(actual_items)}",
+            )
+        # Output order, shape and dtype are observable semantics. The legacy
+        # path below used alignment/truncation and scalar/dtype coercions.
+        for idx, (
+            (expected_kind, expected_value),
+            (actual_kind, actual_value),
+        ) in enumerate(zip(expected_items, actual_items)):
+            try:
+                if expected_kind != actual_kind:
+                    raise AssertionError("output_type_mismatch")
+                if expected_kind == "tensor":
+                    _assert_tensor_metadata_equal(expected_value, actual_value)
+                    if not metadata_only:
+                        _assert_tensor_close(
+                            expected_value.detach().cpu(),
+                            actual_value.detach().cpu(),
+                        )
+                elif not metadata_only:
+                    _assert_scalar_close(expected_value, actual_value)
+            except Exception as error:
+                return Result.fail(
+                    name, f"output:{idx}:{type(error).__name__}:{error}"
+                )
+        return None
+
+    # Explicit compatibility mode. Its passes carry comparison=legacy and
+    # cannot receive strict JIT numeric coverage credit.
     if len(actual_items) < len(expected_items):
         return Result.fail(
             name,
@@ -1987,7 +2122,7 @@ def _compare_output_items(
     return None
 
 
-def _metadata_tensor_items(items: List[FlatOutputItem]) -> List[torch.Tensor]:
+def _metadata_tensor_items(items: list[FlatOutputItem]) -> list[torch.Tensor]:
     return [
         value
         for kind, value in items
@@ -2031,7 +2166,7 @@ def _assert_tensor_range(
 def _randint_bounds(
     base_op: str,
     args: Sequence[Any],
-) -> Tuple[float, float] | None:
+) -> tuple[float, float] | None:
     if base_op == "randint":
         if (
             len(args) >= 3
@@ -2106,8 +2241,8 @@ def _assert_dropout_mask_semantic(
 def _check_random_metadata_semantics(
     name: str,
     args: Sequence[Any],
-    kwargs: Dict[str, Any],
-    actual_items: List[FlatOutputItem],
+    kwargs: dict[str, Any],
+    actual_items: list[FlatOutputItem],
 ) -> Result | None:
     base_op = name.split(".")[0]
     if base_op.endswith("_"):
@@ -2195,10 +2330,10 @@ def _run_numeric_check(
     compile_op: Any,
     compile_schema: torch._C.FunctionSchema,
     compile_args: Sequence[Any],
-    compile_kwargs: Dict[str, Any],
+    compile_kwargs: dict[str, Any],
     ref_op: Any,
     ref_args: Sequence[Any],
-    ref_kwargs: Dict[str, Any],
+    ref_kwargs: dict[str, Any],
     dynamo_compiler: DynamoCompiler,
     *,
     metadata_only: bool,
@@ -2209,7 +2344,7 @@ def _run_numeric_check(
     def op_call(*inputs, **kw):
         return compile_op(*inputs, **kw)
 
-    compiled_inputs_by_id: dict[int, List[Any]] = {}
+    compiled_inputs_by_id: dict[int, list[Any]] = {}
     from buddy.compiler.frontend import DynamoCompiler as _DynamoCompiler
 
     _orig_compile_fx = _DynamoCompiler._compile_fx
@@ -2219,7 +2354,7 @@ def _run_numeric_check(
         return _orig_compile_fx(self, gm, inputs)
 
     try:
-        setattr(_DynamoCompiler, "_compile_fx", _compile_fx_wrapped)
+        _DynamoCompiler._compile_fx = _compile_fx_wrapped
         try:
             with _maybe_capture_dynamic_output_shape_ops(name):
                 graphs, _, skip_reason = _import_graphs(
@@ -2231,15 +2366,14 @@ def _run_numeric_check(
                     prefer_export=True,
                 )
         except Exception as e:
+            if _is_backend_failure(e):
+                return Result.fail(
+                    name, f"import_backend:{type(e).__name__}:{e}"
+                )
             tb = traceback.format_exc()
             classified = _classify_import_exception(tb, name)
             if classified:
                 return Result.skip(name, f"dynamo_uncapturable:{classified}")
-            if type(e).__name__ == "BackendCompilerFailed":
-                return Result.fail(
-                    name,
-                    f"import_backend:{type(e).__name__}:{e}",
-                )
             graph_breaks = _graph_break_count(graph_break_reasons)
             if graph_breaks:
                 return Result.skip(
@@ -2310,18 +2444,25 @@ def _run_numeric_check(
             if semantic_result is not None:
                 return semantic_result
 
-        return Result.passed(name)
+        return Result.passed(
+            name,
+            evidence_kind=(
+                "jit_metadata_and_limited_semantics_only"
+                if metadata_only
+                else "jit_reference_value_comparison"
+            ),
+        )
     except Exception as e:
         return Result.fail(name, f"numeric:{type(e).__name__}:{e}")
     finally:
-        setattr(_DynamoCompiler, "_compile_fx", _orig_compile_fx)
+        _DynamoCompiler._compile_fx = _orig_compile_fx
 
 
 def run_aten_coverage_numeric(
     name: str,
     entry: CoverageEntry,
     dynamo_compiler: DynamoCompiler,
-    templates: Dict[str, Any],
+    templates: dict[str, Any],
 ) -> Result:
     op_name = entry.get("op") or name.split(".")[0]
     if isinstance(op_name, str) and "backward" in op_name:
@@ -2386,9 +2527,9 @@ def run_aten_coverage_numeric(
 
 def _resolve_entries(
     names: Iterable[str],
-    coverage_map: Dict[str, CoverageEntry],
-) -> List[Tuple[str, CoverageEntry]]:
-    entries: List[Tuple[str, CoverageEntry]] = []
+    coverage_map: dict[str, CoverageEntry],
+) -> list[tuple[str, CoverageEntry]]:
+    entries: list[tuple[str, CoverageEntry]] = []
     for name in names:
         entry = coverage_map.get(name)
         if entry is None:
@@ -2411,20 +2552,41 @@ def _reset_dynamo_and_compiler() -> DynamoCompiler:
     return _make_compiler()
 
 
+def check_graph_failures(results, expected_failures):
+    """Assert the graph regression without changing the coverage results."""
+    failures = [result for result in results if result.status == "fail"]
+    unexpected = []
+    for result in failures:
+        expected_reason = expected_failures.get(result.name)
+        if (
+            expected_reason is None
+            or not result.reason.startswith("import_backend:")
+            or expected_reason not in result.reason.splitlines()
+        ):
+            unexpected.append(f"{result.name}: {result.reason}")
+    if unexpected:
+        raise AssertionError(
+            "Unexpected graph failures:\n" + "\n".join(unexpected)
+        )
+    print(
+        f"GRAPH_REGRESSION_CHECK known_failures={len(failures)} unexpected_failures=0"
+    )
+
+
 def run_aten_coverage_batch(
     names: Iterable[str],
     coverage_json: Path | str = DEFAULT_COVERAGE_JSON,
     batch_label: str = "batch",
     max_fails: int = 20,
-    templates: Dict[str, Any] | None = None,
+    templates: dict[str, Any] | None = None,
     show_skips: bool = False,
     mode: str = "numeric",
-) -> List[Result]:
+) -> list[Result]:
     coverage_map = load_coverage_map(coverage_json)
     entries = _resolve_entries(names, coverage_map)
 
     templates = templates or {}
-    results: List[Result] = []
+    results: list[Result] = []
     if mode == "numeric":
         dynamo_compiler = _make_compiler()
         for name, entry in entries:

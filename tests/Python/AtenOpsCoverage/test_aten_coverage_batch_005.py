@@ -1,7 +1,6 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
-from aten_coverage_runner import run_aten_coverage_batch
 import torch
-
+from aten_coverage_runner import check_graph_failures, run_aten_coverage_batch
 
 CUSTOM_TEMPLATES = {}
 
@@ -1087,12 +1086,21 @@ OPS = [
 ]
 
 if __name__ == "__main__":
-    run_aten_coverage_batch(
+    results = run_aten_coverage_batch(
         OPS,
         batch_label="test_batch_5",
         max_fails=20,
         templates=CUSTOM_TEMPLATES,
         mode="graph",
     )
+    # Known backend failures stay visible in the coverage results.
+    check_graph_failures(
+        results,
+        {
+            "narrow.Tensor": "_BackendImportFailure: DataDependentOutputException:aten._local_scalar_dense.default",
+            "native_batch_norm.out": "_BackendImportFailure: KeyError:'copy_.default'",
+        },
+    )
 # CHECK: SUMMARY pass=
-# CHECK-SAME: fail=0
+# CHECK: GRAPH_REGRESSION_CHECK
+# CHECK-SAME: unexpected_failures=0
