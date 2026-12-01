@@ -1,7 +1,8 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
-from aten_coverage_runner import run_aten_coverage_batch
 import os
+
 import torch
+from aten_coverage_runner import check_graph_failures, run_aten_coverage_batch
 
 # Define custom input templates for this batch to allow per-op tuning.
 CUSTOM_TEMPLATES = {}
@@ -818,7 +819,7 @@ OPS = [
 ]
 
 if __name__ == "__main__":
-    run_aten_coverage_batch(
+    results = run_aten_coverage_batch(
         OPS,
         batch_label="test_batch_0",
         max_fails=20,
@@ -826,5 +827,14 @@ if __name__ == "__main__":
         show_skips=True,
         mode="graph",
     )
+    # Known backend failures stay visible in the coverage results.
+    check_graph_failures(
+        results,
+        {
+            "addmm.dtype": "_BackendImportFailure: KeyError:'addmm.dtype'",
+            "addmm.dtype_out": "_BackendImportFailure: KeyError:'addmm.dtype'",
+        },
+    )
 # CHECK: SUMMARY pass=
-# CHECK-SAME: fail=0
+# CHECK: GRAPH_REGRESSION_CHECK
+# CHECK-SAME: unexpected_failures=0

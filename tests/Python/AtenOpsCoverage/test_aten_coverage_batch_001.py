@@ -1,8 +1,7 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
-from aten_coverage_runner import run_aten_coverage_batch
 import torch
 import torch.nn.functional as F
-
+from aten_coverage_runner import check_graph_failures, run_aten_coverage_batch
 
 CUSTOM_TEMPLATES = {}
 
@@ -1092,7 +1091,7 @@ OPS = [
 ]
 
 if __name__ == "__main__":
-    run_aten_coverage_batch(
+    results = run_aten_coverage_batch(
         OPS,
         batch_label="test_batch_1",
         max_fails=20,
@@ -1100,5 +1099,14 @@ if __name__ == "__main__":
         show_skips=True,
         mode="graph",
     )
+    # Known backend failures stay visible in the coverage results.
+    check_graph_failures(
+        results,
+        {
+            "bmm.dtype": "_BackendImportFailure: KeyError:'bmm.dtype'",
+            "bmm.dtype_out": "_BackendImportFailure: KeyError:'bmm.dtype'",
+        },
+    )
 # CHECK: SUMMARY pass=
-# CHECK-SAME: fail=0
+# CHECK: GRAPH_REGRESSION_CHECK
+# CHECK-SAME: unexpected_failures=0

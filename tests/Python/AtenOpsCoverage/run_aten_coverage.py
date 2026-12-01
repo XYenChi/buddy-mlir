@@ -10,10 +10,17 @@ import os
 import runpy
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any
 
+from coverage_reporting import (
+    apply_comparison_policy,
+    evaluate_records,
+    make_manifest,
+    write_manifest,
+)
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -69,32 +76,32 @@ def _bootstrap_pythonpath() -> None:
     sys.path.insert(0, str(THIS_DIR))
 
 
-def _load_batch_vars(path: Path) -> Tuple[List[str], Dict[str, Any]]:
+def _load_batch_vars(path: Path) -> tuple[list[str], dict[str, Any]]:
     mod = runpy.run_path(str(path), run_name="__batch__")
     ops = list(mod.get("OPS", []))
     templates = dict(mod.get("CUSTOM_TEMPLATES", {}) or {})
     return ops, templates
 
 
-def _load_unique_op_names(path: Path) -> List[str]:
+def _load_unique_op_names(path: Path) -> list[str]:
     items = json.loads(path.read_text("utf-8"))
     return [it["op"] for it in items]
 
 
 def _pick_ops_for_unique(
-    catalog_entries: List[Dict[str, Any]],
-    unique_ops: List[str],
+    catalog_entries: list[dict[str, Any]],
+    unique_ops: list[str],
     mode: str,
-) -> List[str]:
-    by_op: Dict[str, List[str]] = defaultdict(list)
+) -> list[str]:
+    by_op: dict[str, list[str]] = defaultdict(list)
     for entry in catalog_entries:
         by_op[entry["op"]].append(entry["overload"])
 
-    selected: List[str] = []
+    selected: list[str] = []
     for op in unique_ops:
         overloads = by_op.get(op, [])
         if not overloads:
-            continue
+            raise RuntimeError(f"unique_base_missing_from_catalog:{op}")
         if mode == "numeric":
             forced = NUMERIC_UNIQUE_OVERLOAD_OVERRIDES.get(op)
             if forced and forced in overloads:
@@ -127,6 +134,9 @@ class OverloadResult:
     overload: str
     status: str  # pass | skip | fail
     reason: str = ""
+    evidence_kind: str = "unclassified"
+    comparison: str = "legacy"
+    schema_version: int = 1
 
 
 @dataclass(frozen=True)
@@ -142,19 +152,20 @@ class OpAggregate:
 
 
 def _run_all_batches(
-    batch_files: List[Path],
+    batch_files: list[Path],
     coverage_json: Path,
     mode: str,
-) -> List[OverloadResult]:
+) -> list[OverloadResult]:
     import aten_coverage_runner as runner
 
-    all_results: List[OverloadResult] = []
+    all_results: list[OverloadResult] = []
     silent_out = io.StringIO()
 
     for batch_path in batch_files:
         ops, templates = _load_batch_vars(batch_path)
-        with contextlib.redirect_stdout(silent_out), contextlib.redirect_stderr(
-            silent_out
+        with (
+            contextlib.redirect_stdout(silent_out),
+            contextlib.redirect_stderr(silent_out),
         ):
             results = runner.run_aten_coverage_batch(
                 ops,
@@ -174,6 +185,9 @@ def _run_all_batches(
                     overload=overload,
                     status=r.status,
                     reason=r.reason or "",
+                    evidence_kind=getattr(r, "evidence_kind", "unclassified"),
+                    comparison=getattr(r, "comparison", "legacy"),
+                    schema_version=getattr(r, "schema_version", 1),
                 )
             )
 
@@ -181,13 +195,13 @@ def _run_all_batches(
 
 
 def _aggregate_by_op(
-    overload_results: List[OverloadResult],
-) -> List[OpAggregate]:
-    by_op: Dict[str, List[OverloadResult]] = defaultdict(list)
+    overload_results: list[OverloadResult],
+) -> list[OpAggregate]:
+    by_op: dict[str, list[OverloadResult]] = defaultdict(list)
     for r in overload_results:
         by_op[r.op].append(r)
 
-    out: List[OpAggregate] = []
+    out: list[OpAggregate] = []
     for op, rows in sorted(by_op.items(), key=lambda kv: kv[0]):
         passed = [r for r in rows if r.status == "pass"]
         failed = [r for r in rows if r.status == "fail"]
@@ -280,11 +294,37 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional output JSON path with per-overload results",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--comparison",
+        choices=("strict", "legacy"),
+        default="strict",
+        help="Strict output contract by default; legacy passes never count toward the numeric gate.",
+    )
+    parser.add_argument(
+        "--min-jit-coverage",
+        type=float,
+        default=None,
+        help="Require this percent of the selected overloads to pass strict JIT value comparison.",
+    )
+    parser.add_argument(
+        "--out-manifest",
+        type=Path,
+        default=None,
+        help="Write catalog/code hashes and selected overload identities.",
+    )
+    args = parser.parse_args()
+    if args.min_jit_coverage is not None and (
+        args.mode != "numeric" or not 0 <= args.min_jit_coverage <= 100
+    ):
+        parser.error(
+            "--min-jit-coverage requires numeric mode and a value in [0, 100]"
+        )
+    return args
 
 
 def main() -> int:
     args = parse_args()
+    apply_comparison_policy(args.comparison)
     _bootstrap_pythonpath()
 
     if args.scope == "ops":
@@ -310,6 +350,9 @@ def main() -> int:
                 overload=r.name.split(".", 1)[1],
                 status=r.status,
                 reason=r.reason or "",
+                evidence_kind=getattr(r, "evidence_kind", "unclassified"),
+                comparison=getattr(r, "comparison", "legacy"),
+                schema_version=getattr(r, "schema_version", 1),
             )
             for r in results
         ]
@@ -340,6 +383,9 @@ def main() -> int:
                 overload=r.name.split(".", 1)[1],
                 status=r.status,
                 reason=r.reason or "",
+                evidence_kind=getattr(r, "evidence_kind", "unclassified"),
+                comparison=getattr(r, "comparison", "legacy"),
+                schema_version=getattr(r, "schema_version", 1),
             )
             for r in results
         ]
@@ -383,6 +429,9 @@ def main() -> int:
                     "overload": r.overload,
                     "status": r.status,
                     "reason": r.reason,
+                    "evidence_kind": r.evidence_kind,
+                    "comparison": r.comparison,
+                    "schema_version": r.schema_version,
                 }
                 for r in sorted(overload_results, key=lambda r: r.name)
             ],
@@ -414,7 +463,20 @@ def main() -> int:
     print(
         f"UNIQUE_OP_SUMMARY pass={passed} fail={failed} skip={skipped} total={total} pass_rate={rate:.4f}"
     )
-    return 0
+    expected = expected_names if args.scope == "all" else set(op_names)
+    records = [asdict(result) for result in overload_results]
+    summary, exit_code = evaluate_records(
+        records, expected, args.min_jit_coverage
+    )
+    print("OVERLOAD_EVIDENCE_SUMMARY " + json.dumps(summary, sort_keys=True))
+    if args.out_manifest:
+        write_manifest(
+            args.out_manifest,
+            make_manifest(
+                THIS_DIR, expected, args.mode, catalog_path=args.catalog
+            ),
+        )
+    return exit_code
 
 
 if __name__ == "__main__":

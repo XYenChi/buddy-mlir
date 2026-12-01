@@ -14,9 +14,17 @@ import json
 import os
 import subprocess
 import sys
-from collections import Counter, defaultdict
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
+
+from coverage_reporting import (
+    apply_comparison_policy,
+    evaluate_records,
+    make_manifest,
+    prepare_result_file,
+    result_record,
+)
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = THIS_DIR.parents[2]
@@ -80,7 +88,7 @@ def _build_op_list() -> list[str]:
     for op in unique_ops:
         ov = by_op.get(op, [])
         if not ov:
-            continue
+            raise RuntimeError(f"unique_base_missing_from_catalog:{op}")
         forced = NUMERIC_OVERRIDES.get(op)
         if forced and forced in ov:
             selected.append(f"{op}.{forced}")
@@ -123,35 +131,33 @@ def _run_worker(name: str) -> dict:
     err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
     if err:
         reason += f":{err[-1][:120]}"
-    return {"name": name, "status": "fail", "reason": reason}
+    return result_record({"name": name, "status": "fail", "reason": reason})
 
 
-def _summarize(out_path: Path) -> None:
+def _summarize(
+    out_path: Path, selected: list[str], minimum: float | None
+) -> int:
     recs = [
         json.loads(line)
         for line in out_path.read_text().splitlines()
         if line.strip()
     ]
-    s = Counter(r["status"] for r in recs)
-    total = len(recs)
-    print()
-    print("=== UNIQUE-SCOPE NUMERIC COVERAGE (subprocess-isolated) ===")
-    print(
-        f"total={total}  pass={s['pass']}  fail={s['fail']}  skip={s['skip']}"
-    )
-    if total:
-        print(f"pass/total = {s['pass']}/{total} = {s['pass'] / total:.4f}")
+    summary, exit_code = evaluate_records(recs, selected, minimum)
+    print("OVERLOAD_EVIDENCE_SUMMARY " + json.dumps(summary, sort_keys=True))
+    return exit_code
 
 
 def _run_worker_safe(name: str) -> dict:
     try:
         return _run_worker(name)
     except subprocess.TimeoutExpired:
-        return {
-            "name": name,
-            "status": "fail",
-            "reason": f"worker_timeout:{WORKER_TIMEOUT_S}s",
-        }
+        return result_record(
+            {
+                "name": name,
+                "status": "fail",
+                "reason": f"worker_timeout:{WORKER_TIMEOUT_S}s",
+            }
+        )
 
 
 def main() -> int:
@@ -171,15 +177,28 @@ def main() -> int:
         default=min(8, os.cpu_count() or 1),
         help="Number of parallel workers (default: min(8, nproc)).",
     )
+    parser.add_argument(
+        "--comparison", choices=("strict", "legacy"), default="strict"
+    )
+    parser.add_argument(
+        "--min-jit-coverage",
+        type=float,
+        default=None,
+        help="Percent of selected overloads passing strict JIT value comparison; skips stay in denominator.",
+    )
     args = parser.parse_args()
-
-    if args.fresh and args.out.exists():
-        args.out.unlink()
-    args.out.parent.mkdir(parents=True, exist_ok=True)
+    if (
+        args.min_jit_coverage is not None
+        and not 0 <= args.min_jit_coverage <= 100
+    ):
+        parser.error("--min-jit-coverage must be in [0, 100]")
+    apply_comparison_policy(args.comparison)
 
     selected = _build_op_list()
     if args.limit:
         selected = selected[: args.limit]
+    manifest = make_manifest(THIS_DIR, selected, "numeric")
+    prepare_result_file(args.out, manifest, fresh=args.fresh)
     done = _load_done(args.out)
     todo = [n for n in selected if n not in done]
     print(
@@ -214,8 +233,7 @@ def main() -> int:
                 )
 
     print("DONE", flush=True)
-    _summarize(args.out)
-    return 0
+    return _summarize(args.out, selected, args.min_jit_coverage)
 
 
 if __name__ == "__main__":
