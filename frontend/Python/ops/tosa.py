@@ -2516,6 +2516,31 @@ def constant_pad_nd_op(node: ConstantPadNdOp, symbol_table):
         tosa_padding.append(before)
         tosa_padding.append(after)
 
+    # TOSA pad does not model negative padding. Crop those dimensions first,
+    # so lowering never constructs a subview with negative source offsets.
+    if any(p < 0 for p in tosa_padding):
+        offsets = [max(-tosa_padding[2 * i], 0) for i in range(ndim)]
+        cropped_shape = [
+            input_shape[i] - offsets[i] - max(-tosa_padding[2 * i + 1], 0)
+            for i in range(ndim)
+        ]
+        if any(size < 0 for size in cropped_shape):
+            raise ValueError("negative padding crops beyond the input shape")
+        input1 = tensor.ExtractSliceOp(
+            ir.RankedTensorType.get(cropped_shape, input_dtype),
+            input1,
+            [],
+            [],
+            [],
+            ir._denseI64ArrayAttr(offsets, None),
+            ir._denseI64ArrayAttr(cropped_shape, None),
+            ir._denseI64ArrayAttr([1] * ndim, None),
+        ).result
+        input_shape = cropped_shape
+        tosa_padding = [max(p, 0) for p in tosa_padding]
+        if not any(tosa_padding):
+            return input1
+
     # Create padding shape operand for tosa.pad.
     # TOSA expects a `!tosa.shape<2*rank>` value with Index element type.
     pad_const = _create_shape_operand(tosa_padding)
@@ -8737,42 +8762,102 @@ def grid_sampler_2d_op(node, symbol_table):
 
 
 def col2im_op(node, symbol_table):
-    """
-    Import the col2im operation.
-    From buddy graph ir's `Col2imOp` operator to MLIR TOSA operations.
-    aten.col2im(self, output_size, kernel_size, dilation, padding, stride) -> Tensor
-
-    This operation rearranges columns back into image blocks.
-    Note: This is a complex operation that typically requires linalg or custom lowering.
-    For now, we provide a reshape-based approximation.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    output_size = node.args[1]  # [H_out, W_out]
-    kernel_size = node.args[2]  # [kH, kW]
-    dilation = node.args[3]  # [dH, dW]
-    padding = node.args[4]  # [padH, padW]
-    stride = node.args[5]  # [sH, sW]
-
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-    input_dtype = ir.RankedTensorType(input_tensor.type).element_type
-
-    H_out, W_out = output_size
-
-    # Input shape is typically (N, C*kH*kW, L) where L is number of blocks
-    # Output shape should be (N, C, H_out, W_out)
-    if len(input_shape) == 3:
-        N, CkHkW, L = input_shape
-        kH, kW = kernel_size
-        C = CkHkW // (kH * kW)
-        out_shape = [N, C, H_out, W_out]
+    """Accumulate column blocks into the image, guarding padded coordinates."""
+    input_tensor = symbol_table[(str(node.args[0]), 0)]
+    input_type = ir.RankedTensorType(input_tensor.type)
+    shape = list(input_type.shape)
+    if len(shape) not in (2, 3) or any(size < 0 for size in shape):
+        raise NotImplementedError(
+            "col2im requires static rank-2 or rank-3 input"
+        )
+    height, width = [int(x) for x in node.args[1]]
+    kh, kw = [int(x) for x in node.args[2]]
+    dh, dw = [int(x) for x in node.args[3]]
+    ph, pw = [int(x) for x in node.args[4]]
+    sh, sw = [int(x) for x in node.args[5]]
+    if min(height, width, kh, kw, dh, dw, sh, sw) <= 0 or min(ph, pw) < 0:
+        raise ValueError("invalid col2im spatial parameters")
+    batch = shape[0] if len(shape) == 3 else 1
+    channels_kernel, columns = shape[-2:]
+    if channels_kernel % (kh * kw):
+        raise ValueError("col2im channels must be divisible by kernel area")
+    channels = channels_kernel // (kh * kw)
+    hcol = (height + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    wcol = (width + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    if min(hcol, wcol) <= 0 or columns != hcol * wcol:
+        raise ValueError(
+            "col2im column count does not match spatial parameters"
+        )
+    out_shape = ([batch] if len(shape) == 3 else []) + [channels, height, width]
+    dtype = input_type.element_type
+    output = memref.AllocOp(ir.MemRefType.get(out_shape, dtype), [], []).result
+    if isinstance(dtype, ir.ComplexType):
+        real_type = dtype.element_type
+        real_zero = arith.ConstantOp(
+            real_type, ir.FloatAttr.get(real_type, 0.0)
+        ).result
+        zero = complex_dialect.CreateOp(dtype, real_zero, real_zero).result
+        add = complex_dialect.AddOp
+    elif isinstance(dtype, (ir.FloatType, ir.BF16Type)):
+        zero = arith.ConstantOp(dtype, ir.FloatAttr.get(dtype, 0.0)).result
+        add = arith.AddFOp
     else:
-        # Fallback for unexpected shapes
-        out_shape = list(node.tensor_meta["shape"])
+        zero = arith.ConstantOp(dtype, ir.IntegerAttr.get(dtype, 0)).result
+        add = arith.AddIOp
+    linalg.fill(zero, outs=[output])
+    index_type = ir.IndexType.get()
 
-    # Simplified: reshape to output shape
-    # A proper implementation would need to accumulate overlapping blocks
-    new_shape_operand = _create_shape_operand(out_shape)
-    return tosa.ReshapeOp(input_tensor, new_shape_operand)
+    def const(value):
+        return arith.ConstantOp(index_type, value).result
+
+    c0, c1 = const(0), const(1)
+    bounds = [const(x) for x in (batch, channels, kh, kw, hcol, wcol)]
+
+    def loops(axis, indices):
+        if axis < len(bounds):
+            loop = scf.ForOp(c0, bounds[axis], c1)
+            with ir.InsertionPoint(loop.body):
+                loops(axis + 1, indices + [loop.induction_variable])
+                scf.YieldOp([])
+            return
+        n, c, ky, kx, ly, lx = indices
+        column_y = arith.MulIOp(ly, const(sh)).result
+        kernel_y = arith.MulIOp(ky, const(dh)).result
+        column_x = arith.MulIOp(lx, const(sw)).result
+        kernel_x = arith.MulIOp(kx, const(dw)).result
+        y_sum = arith.AddIOp(column_y, kernel_y).result
+        x_sum = arith.AddIOp(column_x, kernel_x).result
+        y = arith.SubIOp(y_sum, const(ph)).result
+        x = arith.SubIOp(x_sum, const(pw)).result
+        y_lower = arith.CmpIOp(arith.CmpIPredicate.sge, y, c0).result
+        y_upper = arith.CmpIOp(arith.CmpIPredicate.slt, y, const(height)).result
+        x_lower = arith.CmpIOp(arith.CmpIPredicate.sge, x, c0).result
+        x_upper = arith.CmpIOp(arith.CmpIPredicate.slt, x, const(width)).result
+        y_valid = arith.AndIOp(y_lower, y_upper).result
+        x_valid = arith.AndIOp(x_lower, x_upper).result
+        valid = arith.AndIOp(y_valid, x_valid).result
+        condition = scf.IfOp(valid)
+        with ir.InsertionPoint(condition.then_block):
+            channel_base = arith.MulIOp(c, const(kh * kw)).result
+            kernel_row = arith.MulIOp(ky, const(kw)).result
+            kernel_offset = arith.AddIOp(kernel_row, kx).result
+            channel = arith.AddIOp(channel_base, kernel_offset).result
+            column_row = arith.MulIOp(ly, const(wcol)).result
+            column = arith.AddIOp(column_row, lx).result
+            source_indices = ([n] if len(shape) == 3 else []) + [
+                channel,
+                column,
+            ]
+            target_indices = ([n] if len(shape) == 3 else []) + [c, y, x]
+            value = tensor.ExtractOp(input_tensor, source_indices).result
+            previous = memref.LoadOp(output, target_indices).result
+            memref.StoreOp(add(previous, value).result, output, target_indices)
+            scf.YieldOp([])
+
+    loops(0, [])
+    return bufferization.ToTensorOp(
+        ir.RankedTensorType.get(out_shape, dtype), output, restrict=True
+    )
 
 
 def sym_size_op(node, symbol_table):

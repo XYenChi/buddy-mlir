@@ -3660,6 +3660,8 @@ def index_put_op(
     Returns:
         op: The MLIR operation representing the converted IndexPutOp.
     """
+    from buddy_mlir.dialects import cf
+
     output_shape = list(node.tensor_meta["shape"])
     dtype = node.tensor_meta["dtype"]
     mlir_dtype = mlir_element_type_get(dtype)
@@ -3722,6 +3724,17 @@ def index_put_op(
         if d >= len(input2) or input2[d] is None
     ]
     broadcast_rank = len(input3_shape) - len(non_index_dims)
+    indexed_dims = [d for d, index in enumerate(input2) if index is not None]
+    # Adjacent advanced indices replace their dimensions in-place. Separated
+    # advanced indices instead move the broadcast dimensions to the front.
+    contiguous_indices = bool(indexed_dims) and indexed_dims == list(
+        range(indexed_dims[0], indexed_dims[-1] + 1)
+    )
+    prefix_rank = indexed_dims[0] if contiguous_indices else 0
+    broadcast_positions = list(range(prefix_rank, prefix_rank + broadcast_rank))
+    non_index_positions = [
+        i for i in range(len(input3_shape)) if i not in broadcast_positions
+    ]
 
     # Vector path uses a single permutation_map for transfer_read/write.
     # Keep it on equal-rank source/destination updates only.
@@ -3872,7 +3885,7 @@ def index_put_op(
 
         return value
 
-    index_iter_shape = input3_shape[:broadcast_rank]
+    index_iter_shape = [input3_shape[i] for i in broadcast_positions]
 
     # Convert index tensors to memrefs.
     # Prefer full-shape broadcast (covers complex patterns like col2im), and
@@ -3936,20 +3949,33 @@ def index_put_op(
                     idx_access = (
                         val_index
                         if input2_use_full_shape[d]
-                        else val_index[:broadcast_rank]
+                        else [val_index[i] for i in broadcast_positions]
                     )
                     idx_dim_val = memref.LoadOp(
                         input2_memref[d], idx_access
                     ).result
-                    idx_dim = arith.IndexCastOp(ir.IndexType.get(), idx_dim_val)
+                    index_type = ir.IndexType.get()
+                    idx_dim = arith.IndexCastOp(index_type, idx_dim_val).result
+                    zero = arith.ConstantOp(index_type, 0).result
+                    size = arith.ConstantOp(index_type, output_shape[d]).result
+                    negative = arith.CmpIOp(
+                        arith.CmpIPredicate.slt, idx_dim, zero
+                    ).result
+                    wrapped = arith.AddIOp(idx_dim, size).result
+                    idx_dim = arith.SelectOp(negative, wrapped, idx_dim).result
+                    lower_ok = arith.CmpIOp(
+                        arith.CmpIPredicate.sge, idx_dim, zero
+                    ).result
+                    upper_ok = arith.CmpIOp(
+                        arith.CmpIPredicate.slt, idx_dim, size
+                    ).result
+                    valid = arith.AndIOp(lower_ok, upper_ok).result
+                    cf.AssertOp(valid, "index_put index out of bounds")
                     store_index.append(idx_dim)
                 else:
-                    if len(input3_shape) == len(output_shape):
-                        store_index.append(idx_vars[d])
-                    else:
-                        source_pos = broadcast_rank + non_index_cursor
-                        store_index.append(idx_vars[source_pos])
-                        non_index_cursor += 1
+                    source_pos = non_index_positions[non_index_cursor]
+                    store_index.append(idx_vars[source_pos])
+                    non_index_cursor += 1
 
             if accumulate:
                 # Load existing value and add

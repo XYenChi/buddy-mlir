@@ -69,6 +69,20 @@ def check(name, function, inputs, decompose):
     print(json.dumps({"case": name, "status": "pass", "calls": 2}), flush=True)
 
 
+def col_values(output, kernel, dilation, padding, stride, batch):
+    h = (
+        output[0] + 2 * padding[0] - dilation[0] * (kernel[0] - 1) - 1
+    ) // stride[0] + 1
+    w = (
+        output[1] + 2 * padding[1] - dilation[1] * (kernel[1] - 1) - 1
+    ) // stride[1] + 1
+    shape = ([batch] if batch else []) + [2 * kernel[0] * kernel[1], h * w]
+    count = 1
+    for size in shape:
+        count *= size
+    return torch.arange(count, dtype=torch.float32).reshape(shape) / 17
+
+
 def cases():
     # Both FP element sizes, rank-zero complex outputs, and a strided input.
     for dtype in (torch.float32,):
@@ -110,6 +124,51 @@ def cases():
                 [image, grid],
                 decompose,
             )
+
+    # Batched overlap with padding, and unbatched dilation/unequal strides.
+    for decompose in (False, True):
+        for batch in (2,):
+            output, kernel, dilation, padding, stride = (
+                ([4, 5], [2, 2], [1, 1], [1, 1], [1, 1])
+                if batch
+                else ([6, 7], [2, 3], [2, 2], [1, 2], [2, 1])
+            )
+
+            def fold(
+                x,
+                output=output,
+                kernel=kernel,
+                dilation=dilation,
+                padding=padding,
+                stride=stride,
+            ):
+                return torch.ops.aten.col2im.default(
+                    x, output, kernel, dilation, padding, stride
+                )
+
+            yield (
+                f"col2im-{decompose}-{batch}",
+                fold,
+                [col_values(output, kernel, dilation, padding, stride, batch)],
+                decompose,
+            )
+
+    # Adjacent and separated advanced dimensions use different axis ordering.
+    for separated in (False, True):
+        base = torch.zeros(2, 3, 4)
+        i = torch.tensor([0, -1])
+        j = torch.tensor([0, -1])
+        if separated:
+            indices = [i, None, j]
+            values = torch.arange(6.0).reshape(2, 3)
+        else:
+            indices = [None, i, j]
+            values = torch.arange(4.0).reshape(2, 2)
+
+        def update(x, values, indices=indices):
+            return torch.ops.aten.index_put.default(x, indices, values, True)
+
+        yield (f"index-put-{separated}", update, [base, values], False)
 
 
 def main():
