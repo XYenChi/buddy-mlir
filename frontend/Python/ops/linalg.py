@@ -8981,145 +8981,85 @@ def pdist_forward_op(
     node: PdistForwardOp,
     symbol_table: dict[tuple[str, int], ir.Operation],
 ):
-    """
-    Compute pairwise distance within a set of vectors using linalg/scf loops.
-
-    _pdist_forward(input, p) -> Tensor
-
-    input: [N, D]
-    p: distance order (p-norm), typically 2.0 for Euclidean
-    output: [N*(N-1)/2] flattened upper triangular distances
-
-    Computes d(input[i], input[j]) for all i < j.
-
-    For p=2 (Euclidean):
-    d[i,j] = sqrt(sum_k((input[i,k] - input[j,k])^2))
-
-    This implementation correctly extracts the upper triangular elements
-    in the order: (0,1), (0,2), ..., (0,N-1), (1,2), ..., (N-2,N-1)
-
-    Parameters:
-        node (PdistForwardOp): The Buddy PdistForwardOp node.
-        symbol_table (dict): A dictionary mapping tensor names to MLIR operations.
-
-    Returns:
-        op: The operation returning the pdist result tensor.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0), node.args[0])
+    """Lower the upper triangle using tensor and SSA loop-carried state."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    source_type = ir.RankedTensorType(source.type)
+    n, features = source_type.shape
     p = node.args[1] if len(node.args) > 1 else 2.0
+    if n < 0 or features < 0:
+        raise NotImplementedError("pdist requires static shapes")
+    if not isinstance(p, (int, float)) or not p >= 0:
+        raise NotImplementedError("pdist requires a nonnegative constant p")
 
-    input_type = ir.RankedTensorType(input_tensor.type)
-    input_shape = list(input_type.shape)
-    element_type = input_type.element_type
-
-    N = input_shape[0]
-    D = input_shape[1]
-
-    # Output size: N*(N-1)/2 (upper triangular excluding diagonal)
-    output_size = N * (N - 1) // 2
-    output_shape = [output_size]
-    output_tensor_type = ir.RankedTensorType.get(output_shape, element_type)
-
-    # Convert input to memref for random access
-    input_memref_type = ir.MemRefType.get(input_shape, element_type)
-    input_memref = bufferization.ToBufferOp(input_memref_type, input_tensor)
-
-    # Create output memref
-    output_memref_type = ir.MemRefType.get(output_shape, element_type)
-    output_memref = memref.AllocOp(output_memref_type, [], [])
-
-    # Create constants
-    zero_idx = arith.ConstantOp(ir.IndexType.get(), 0)
-    one_idx = arith.ConstantOp(ir.IndexType.get(), 1)
-    n_idx = arith.ConstantOp(ir.IndexType.get(), N)
-    d_idx = arith.ConstantOp(ir.IndexType.get(), D)
-
-    # Create float constants
-    zero_f = arith.ConstantOp(element_type, ir.FloatAttr.get(element_type, 0.0))
-    eps_f = arith.ConstantOp(
-        element_type, ir.FloatAttr.get(element_type, 1e-12)
+    element = source_type.element_type
+    acc_type = (
+        ir.F32Type.get()
+        if isinstance(element, (ir.F16Type, ir.BF16Type))
+        else element
     )
 
-    # Output index counter - use memref to track it
-    counter_memref_type = ir.MemRefType.get([1], ir.IndexType.get())
-    counter_memref = memref.AllocOp(counter_memref_type, [], [])
-    memref.StoreOp(zero_idx, counter_memref, [zero_idx])
+    def index(value):
+        return arith.ConstantOp(ir.IndexType.get(), value).result
 
-    # Outer loop: i from 0 to N-1
-    i_loop = scf.ForOp(zero_idx, n_idx, one_idx)
-    with ir.InsertionPoint(i_loop.body):
-        i = i_loop.induction_variable
+    def number(value):
+        return arith.ConstantOp(
+            acc_type, ir.FloatAttr.get(acc_type, value)
+        ).result
 
-        # Inner loop start: j from i+1 to N
-        j_start = arith.AddIOp(i, one_idx)
+    zero, one, n_bound, feature_bound = map(index, (0, 1, n, features))
+    acc_zero, acc_one = number(0.0), number(1.0)
+    exponent = number(float(p)) if p not in (0, 1, 2, float("inf")) else None
+    inv_exponent = number(1.0 / p) if exponent is not None else None
+    initial = tensor.EmptyOp([n * (n - 1) // 2], element).result
 
-        j_loop = scf.ForOp(j_start.result, n_idx, one_idx)
-        with ir.InsertionPoint(j_loop.body):
-            j = j_loop.induction_variable
+    outer = scf.ForOp(zero, n_bound, one, [initial, zero])
+    with ir.InsertionPoint(outer.body):
+        i = outer.induction_variable
+        start = arith.AddIOp(i, one).result
+        inner = scf.ForOp(start, n_bound, one, list(outer.inner_iter_args))
+        with ir.InsertionPoint(inner.body):
+            j = inner.induction_variable
+            reduction = scf.ForOp(zero, feature_bound, one, [acc_zero])
+            with ir.InsertionPoint(reduction.body):
+                k = reduction.induction_variable
+                a = tensor.ExtractOp(source, [i, k]).result
+                b = tensor.ExtractOp(source, [j, k]).result
+                if element != acc_type:
+                    a = arith.ExtFOp(acc_type, a).result
+                    b = arith.ExtFOp(acc_type, b).result
+                magnitude = math.AbsFOp(arith.SubFOp(a, b).result).result
+                acc = reduction.inner_iter_args[0]
+                if p == 0:
+                    nonzero = arith.CmpFOp(
+                        arith.CmpFPredicate.UNE, magnitude, acc_zero
+                    ).result
+                    term = arith.SelectOp(nonzero, acc_one, acc_zero).result
+                elif p == 1 or p == float("inf"):
+                    term = magnitude
+                elif p == 2:
+                    term = arith.MulFOp(magnitude, magnitude).result
+                else:
+                    term = math.PowFOp(magnitude, exponent).result
+                if p == float("inf"):
+                    result = arith.MaxNumFOp(acc, term).result
+                else:
+                    result = arith.AddFOp(acc, term).result
+                scf.YieldOp([result])
 
-            # Compute Euclidean distance between input[i] and input[j]
-            # dist = sqrt(sum_k((input[i,k] - input[j,k])^2))
-
-            # Sum loop over dimension D
-            # Initialize accumulator
-            acc_memref_type = ir.MemRefType.get([1], element_type)
-            acc_memref = memref.AllocOp(acc_memref_type, [], [])
-            memref.StoreOp(zero_f, acc_memref, [zero_idx])
-
-            k_loop = scf.ForOp(zero_idx, d_idx, one_idx)
-            with ir.InsertionPoint(k_loop.body):
-                k = k_loop.induction_variable
-
-                # Load input[i, k] and input[j, k]
-                val_i = memref.LoadOp(input_memref, [i, k])
-                val_j = memref.LoadOp(input_memref, [j, k])
-
-                # diff = input[i,k] - input[j,k]
-                diff = arith.SubFOp(val_i.result, val_j.result)
-
-                # diff_sq = diff * diff
-                diff_sq = arith.MulFOp(diff.result, diff.result)
-
-                # acc += diff_sq
-                old_acc = memref.LoadOp(acc_memref, [zero_idx])
-                new_acc = arith.AddFOp(old_acc.result, diff_sq.result)
-                memref.StoreOp(new_acc, acc_memref, [zero_idx])
-
-                scf.YieldOp(k_loop.inner_iter_args)
-
-            # Load final sum
-            sum_sq = memref.LoadOp(acc_memref, [zero_idx])
-
-            # Add epsilon for numerical stability
-            sum_sq_eps = arith.AddFOp(sum_sq.result, eps_f)
-
-            # Compute sqrt
-            dist = math.SqrtOp(sum_sq_eps.result)
-
-            # Store to output[counter]
-            counter_val = memref.LoadOp(counter_memref, [zero_idx])
-            memref.StoreOp(dist, output_memref, [counter_val.result])
-
-            # Increment counter
-            new_counter = arith.AddIOp(counter_val.result, one_idx)
-            memref.StoreOp(new_counter, counter_memref, [zero_idx])
-
-            # Deallocate inner accumulator
-            memref.DeallocOp(acc_memref)
-
-            scf.YieldOp(j_loop.inner_iter_args)
-
-        scf.YieldOp(i_loop.inner_iter_args)
-
-    # Deallocate counter
-    memref.DeallocOp(counter_memref)
-
-    # Convert output memref to tensor
-    op = bufferization.ToTensorOp(
-        output_tensor_type, output_memref, restrict=True
-    )
-
-    return op
+            result = reduction.results[0]
+            if p == 2:
+                result = math.SqrtOp(result).result
+            elif inv_exponent is not None:
+                result = math.PowFOp(result, inv_exponent).result
+            if element != acc_type:
+                result = arith.TruncFOp(element, result).result
+            result_tensor, offset = inner.inner_iter_args
+            result_tensor = tensor.InsertOp(
+                result, result_tensor, [offset]
+            ).result
+            scf.YieldOp([result_tensor, arith.AddIOp(offset, one).result])
+        scf.YieldOp(list(inner.results))
+    return outer.results[0]
 
 
 def fft_r2c_op(
