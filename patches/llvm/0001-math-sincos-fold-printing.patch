@@ -1,0 +1,23 @@
+--- a/mlir/test/Dialect/Math/canonicalize.mlir
++++ b/mlir/test/Dialect/Math/canonicalize.mlir
+@@ -660,8 +660,10 @@
+   return %0 : f32
+ }
+
++// Host libm implementations may differ in the last bit of sinf(1). The
++// printer may choose scientific notation when it round-trips losslessly.
+ // CHECK-LABEL: @sincos_fold_f32
+-// CHECK: %[[sin:.+]] = arith.constant 0.84{{[0-9]+}} : f32
++// CHECK: %[[sin:.+]] = arith.constant {{(0\.84147[0-9]*|8\.4147[0-9]*e-01)}} : f32
+ // CHECK: %[[cos:.+]] = arith.constant 0.54{{[0-9]+}} : f32
+ // CHECK: return %[[sin]], %[[cos]]
+ func.func @sincos_fold_f32() -> (f32, f32) {
+@@ -681,7 +683,7 @@
+ }
+
+ // CHECK-LABEL: @sincos_fold_vec
+-// CHECK: %[[sin:.+]] = arith.constant dense<[0.000000e+00, 0.84{{[0-9]+}}, 0.000000e+00, 0.84{{[0-9]+}}]> : vector<4xf32>
++// CHECK: %[[sin:.+]] = arith.constant dense<[0.000000e+00, {{(0\.84147[0-9]*|8\.4147[0-9]*e-01)}}, 0.000000e+00, {{(0\.84147[0-9]*|8\.4147[0-9]*e-01)}}]> : vector<4xf32>
+ // CHECK: %[[cos:.+]] = arith.constant dense<[1.000000e+00, 0.54{{[0-9]+}}, 1.000000e+00, 0.54{{[0-9]+}}]> : vector<4xf32>
+ // CHECK: return %[[sin]], %[[cos]]
+ func.func @sincos_fold_vec() -> (vector<4xf32>, vector<4xf32>) {

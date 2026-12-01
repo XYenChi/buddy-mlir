@@ -1,0 +1,69 @@
+name: MLIR sincos regression
+
+on:
+  push:
+    paths: &sincos_paths
+      - llvm
+      - .gitmodules
+      - patches/llvm/0001-math-sincos-fold-printing.patch
+      - scripts/apply_llvm_patches.sh
+      - .github/scripts/verify_macos_sincos.py
+      - .github/workflows/verify-mlir-sincos.yml
+  pull_request:
+    paths: *sincos_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hosted:
+    runs-on: macos-15
+    timeout-minutes: 30
+    # A successful fallback can recover this check. Fork PRs finish on GitHub.
+    continue-on-error: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    outputs:
+      passed: ${{ steps.complete.outputs.passed }}
+    steps: &sincos_steps
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Run the pinned sincos cases with native LLVM tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm_bin="$(brew --prefix llvm)/bin"
+          if [[ ! -x "$llvm_bin/mlir-opt" || ! -x "$llvm_bin/FileCheck" ]]; then
+            brew install llvm
+          fi
+          python3 .github/scripts/verify_macos_sincos.py \
+            --llvm-bin "$llvm_bin" --require-macos-arm64 \
+            --output-dir "$RUNNER_TEMP/sincos-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+      - name: Upload sincos results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mlir-sincos-${{ github.job }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sincos-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          retention-days: 14
+
+      - id: complete
+        shell: bash
+        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+
+  fallback:
+    needs: hosted
+    if: >-
+      ${{ !cancelled() && (needs.hosted.result == 'failure' ||
+          (needs.hosted.result == 'success' && needs.hosted.outputs.passed != 'true')) &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 30
+    steps: *sincos_steps
