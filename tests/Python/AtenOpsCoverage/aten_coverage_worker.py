@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Worker for a single op. Prints one JSON line to stdout and exits.
+"""Worker for isolated operator coverage.
 
-Invoked by run_unique_numeric_isolated.py as a subprocess so that any
-SIGSEGV / SIGABRT in LLVM JIT code only kills this worker, not the
-coverage run as a whole.
+The single-op numeric interface emits one JSON line. Batch mode streams
+progress frames so the coordinator can resume after a native crash.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import runpy
 import sys
 import traceback
+from dataclasses import asdict
 from pathlib import Path
+
+from coverage_reporting import result_record
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = THIS_DIR.parents[2]
@@ -37,17 +40,50 @@ def _bootstrap_pythonpath() -> None:
     sys.path.insert(0, str(THIS_DIR))
 
 
+def _run_batch(
+    mode: str, catalog: Path, batch: Path | None, output: Path
+) -> int:
+    names = json.load(sys.stdin)
+    _bootstrap_pythonpath()
+    import aten_coverage_runner as runner
+
+    coverage = runner.load_coverage_map(catalog)
+    templates = (
+        runpy.run_path(str(batch), run_name="__batch__").get(
+            "CUSTOM_TEMPLATES", {}
+        )
+        if batch is not None
+        else {}
+    )
+    run = (
+        runner.run_aten_op
+        if mode == "graph"
+        else runner.run_aten_coverage_numeric
+    )
+    with output.open("w", encoding="utf-8") as frames:
+        for name, entry in runner._resolve_entries(names, coverage):
+            # Both import paths accumulate graphs on the compiler instance.
+            compiler = runner._reset_dynamo_and_compiler()
+            print(json.dumps(name), file=frames, flush=True)
+            result = run(name, entry, compiler, templates)
+            print(json.dumps(asdict(result)), file=frames, flush=True)
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) in (5, 6) and sys.argv[1] == "--batch":
+        mode = sys.argv[2]
+        if mode not in ("graph", "numeric"):
+            raise ValueError(f"Unsupported worker mode: {mode}")
+        batch = Path(sys.argv[4]) if len(sys.argv) == 6 else None
+        return _run_batch(mode, Path(sys.argv[3]), batch, Path(sys.argv[-1]))
     if len(sys.argv) != 2:
         print("usage: aten_coverage_worker.py <op.overload>", file=sys.stderr)
         return 2
     name = sys.argv[1]
     _bootstrap_pythonpath()
 
-    from dataclasses import asdict
-
     import aten_coverage_runner as R
-    from coverage_reporting import result_record
 
     cov_map = R.load_coverage_map(THIS_DIR / "aten_coverage_catalog.json")
     entry = cov_map.get(name) or {

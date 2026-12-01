@@ -6,6 +6,7 @@ evidence_kind/comparison/schema_version; pass alone is not numeric coverage.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.metadata
 import json
@@ -16,6 +17,21 @@ from pathlib import Path
 
 RESULT_SCHEMA_VERSION = 2
 LEGACY_COMPARISON_ENV = "BUDDY_ATEN_COVERAGE_LEGACY_COMPARE"
+
+
+def load_curated_op_names(path: Path) -> list[str]:
+    """Read a lit batch's operator list without importing Torch or Buddy."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    (ops,) = (
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "OPS"
+            for target in node.targets
+        )
+    )
+    return ast.literal_eval(ops)
 
 
 def comparison_policy() -> str:
@@ -106,7 +122,9 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def make_manifest(suite: Path, selected, mode: str, *, catalog_path=None):
+def make_manifest(
+    suite: Path, selected, mode: str, *, catalog_path=None, template_paths=()
+):
     catalog = catalog_path or suite / "aten_coverage_catalog.json"
     validate_catalog_entries(json.loads(catalog.read_text(encoding="utf-8")))
     code_files = (
@@ -120,7 +138,7 @@ def make_manifest(suite: Path, selected, mode: str, *, catalog_path=None):
         torch_distribution = importlib.metadata.version("torch")
     except importlib.metadata.PackageNotFoundError:
         torch_distribution = None
-    return {
+    manifest = {
         "schema_version": RESULT_SCHEMA_VERSION,
         "selection_scope": "fixed_catalog_overloads",
         "catalog_sha256": _sha256(catalog),
@@ -148,6 +166,14 @@ def make_manifest(suite: Path, selected, mode: str, *, catalog_path=None):
         },
         "limitations": "Native Buddy/LLVM and locally rebuilt torch library bytes are not fingerprinted; use a new result path after rebuilding runtimes.",
     }
+    if template_paths:
+        manifest["template_sha256"] = {
+            path.name: _sha256(path) for path in template_paths
+        }
+        manifest["environment"]["BUDDY_OC_DTYPE_VARIANT"] = os.environ.get(
+            "BUDDY_OC_DTYPE_VARIANT"
+        )
+    return manifest
 
 
 def write_manifest(path: Path, manifest: dict) -> None:

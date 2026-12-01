@@ -123,9 +123,16 @@ def _run_worker(name: str) -> dict:
         if line.startswith("{") and line.endswith("}"):
             last = line
     if last:
-        with contextlib.suppress(Exception):
-            return json.loads(last)
-    # Worker died before printing a JSON record.
+        with contextlib.suppress(ValueError):
+            record = json.loads(last)
+            status = record.get("status")
+            if (
+                record.get("name") == name
+                and status in ("pass", "skip", "fail")
+                and proc.returncode == int(status == "fail")
+            ):
+                return record
+    # A record is only complete when the worker exits with its expected status.
     sig = -proc.returncode if proc.returncode < 0 else proc.returncode
     reason = f"worker_died:exit={sig}"
     err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
