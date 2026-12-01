@@ -52,6 +52,7 @@ from ..graph import (
     AdaptiveMaxPool1dOp,
     AdaptiveMaxPool2dOp,
     AddbmmOp,
+    AddCDivOp,
     AddCMulOp,
     AddMMOp,
     AddOp,
@@ -121,6 +122,7 @@ from ..graph import (
     FlipOp,
     FloorDivideOp,
     FloorOp,
+    FmaOp,
     FmodOp,
     FrexpOp,
     FullLikeOp,
@@ -767,6 +769,106 @@ def addcmul_op(node: AddCMulOp, symbol_table):
     if value != 1:
         product = _gen_arith_binary_op(product, value, tosa.MulOp).result
     return _gen_arith_binary_op(input_, product, tosa.AddOp)
+
+
+def _lower_float_ternary(node, symbol_table, compute):
+    """Build a broadcastable scalar region for three floating tensor operands."""
+    shape = list(node.tensor_meta["shape"])
+    out_type = mlir_element_type_get(node.tensor_meta["dtype"])
+    supported = (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type)
+    if not isinstance(out_type, supported):
+        raise NotImplementedError(
+            "ternary operation requires floating-point output"
+        )
+    acc_type = (
+        ir.F64Type.get()
+        if isinstance(out_type, ir.F64Type)
+        else ir.F32Type.get()
+    )
+    # Inductor can pass the addcdiv scale directly as a prims.fma scalar.
+    inputs = [
+        _scalar_to_tensor(arg, acc_type, [])
+        if isinstance(arg, (int, float))
+        else symbol_table[(str(arg), 0)]
+        for arg in node.args[:3]
+    ]
+    input_types = [ir.RankedTensorType(value.type) for value in inputs]
+    if any(dim < 0 for dim in shape) or any(
+        dim < 0 for ty in input_types for dim in ty.shape
+    ):
+        raise NotImplementedError(
+            "floating ternary operation requires static shapes"
+        )
+    if not all(isinstance(ty.element_type, supported) for ty in input_types):
+        raise NotImplementedError(
+            "ternary operation requires floating-point tensors"
+        )
+    rank = len(shape)
+    maps = [
+        ir.AffineMap.get(
+            rank,
+            0,
+            [
+                ir.AffineConstantExpr.get(0)
+                if size == 1
+                else ir.AffineDimExpr.get(rank - len(ty.shape) + dim)
+                for dim, size in enumerate(ty.shape)
+            ],
+        )
+        for ty in input_types
+    ]
+    output = tensor.EmptyOp(shape, out_type).result
+    op = linalg.GenericOp(
+        [output.type],
+        inputs,
+        [output],
+        ir.ArrayAttr.get(
+            [
+                ir.AffineMapAttr.get(m)
+                for m in maps + [ir.AffineMap.get_identity(rank)]
+            ]
+        ),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+        ),
+    )
+    block = ir.Block.create_at_start(
+        op.region, [ty.element_type for ty in input_types] + [out_type]
+    )
+    with ir.InsertionPoint(block):
+        operands = [
+            arith.ExtFOp(acc_type, v).result if v.type != acc_type else v
+            for v in block.arguments[:3]
+        ]
+        result = compute(acc_type, *operands)
+        if result.type != out_type:
+            result = arith.TruncFOp(out_type, result).result
+        linalg.YieldOp([result])
+    return op
+
+
+def addcdiv_op(node: AddCDivOp, symbol_table):
+    """Lower addcdiv with PyTorch's multiply/divide/add order."""
+    value = node.kwargs.get("value", 1)
+    if not isinstance(value, (int, float)):
+        raise NotImplementedError("addcdiv requires a constant value")
+
+    def compute(acc_type, base, left, right):
+        scale = arith.ConstantOp(
+            acc_type, ir.FloatAttr.get(acc_type, float(value))
+        ).result
+        scaled = arith.MulFOp(scale, left).result
+        quotient = arith.DivFOp(scaled, right).result
+        return arith.AddFOp(base, quotient).result
+
+    return _lower_float_ternary(node, symbol_table, compute)
+
+
+def fma_op(node: FmaOp, symbol_table):
+    """Lower prims.fma emitted by the Inductor addcdiv decomposition."""
+    return _lower_float_ternary(
+        node, symbol_table, lambda _, a, b, c: math.FmaOp(a, b, c).result
+    )
 
 
 def sub_op(node: SubOp, symbol_table):
@@ -14650,6 +14752,8 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
 ops_registry = {
     "AddOp": add_op,
     "AddCMulOp": addcmul_op,
+    "AddCDivOp": addcdiv_op,
+    "FmaOp": fma_op,
     "MulOp": mul_op,
     "SubOp": sub_op,
     "SumDimOp": sum_op,

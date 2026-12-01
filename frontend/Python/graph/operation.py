@@ -454,6 +454,18 @@ class AddCMulOp(Op):
         self._op_type = OpType.BroadcastType
 
 
+class AddCDivOp(Op):
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.BroadcastType
+
+
+class FmaOp(Op):
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.BroadcastType
+
+
 class AddMMOp(Op):
     def __init__(self) -> None:
         super().__init__()

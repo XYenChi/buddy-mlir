@@ -191,6 +191,8 @@ class DynamoCompiler:
             "silu.default": SiluOp,
             "add.Tensor": AddOp,
             "addcmul.default": AddCMulOp,
+            "addcdiv.default": AddCDivOp,
+            "fma.default": FmaOp,
             "addmm.default": AddMMOp,
             "addbmm.default": AddbmmOp,
             "addbmm_.default": AddbmmOp,
