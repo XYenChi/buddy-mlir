@@ -925,7 +925,7 @@
   },
   {
     "op": "_grouped_mm",
-    "overload_count": 2
+    "overload_count": 1
   },
   {
     "op": "_has_compatible_shallow_copy_type",
@@ -1293,11 +1293,11 @@
   },
   {
     "op": "_philox_uniform",
-    "overload_count": 4
+    "overload_count": 2
   },
   {
     "op": "_philox_uniform_",
-    "overload_count": 2
+    "overload_count": 1
   },
   {
     "op": "_pin_memory",
@@ -1317,14 +1317,6 @@
   },
   {
     "op": "_propagate_xla_data",
-    "overload_count": 1
-  },
-  {
-    "op": "_quantize_tensor",
-    "overload_count": 1
-  },
-  {
-    "op": "_quantize_tensor_dual",
     "overload_count": 1
   },
   {
@@ -1810,10 +1802,6 @@
   {
     "op": "_upsample_bilinear2d_aa_backward",
     "overload_count": 2
-  },
-  {
-    "op": "_upsample_inter_area2d",
-    "overload_count": 3
   },
   {
     "op": "_upsample_lanczos2d_aa",
