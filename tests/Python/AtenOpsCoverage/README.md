@@ -57,12 +57,14 @@ The PyTorch release ATen coverage workflow polls the latest stable PyTorch
 release daily. It resolves the release tag to a commit and reuses the Buddy
 Linux x64 build job with a CPU wheel constrained to that release version.
 
-The audit regenerates the catalog from that commit and tests every entry in
-graph and strict numeric modes. Its Actions artifact contains the manifest,
-individual results, logs, and a summary of native schema changes against the
-checked-in catalog. A complete report can include failed or skipped overloads.
-Infrastructure errors and incomplete results leave diagnostics and are retried
-on a later scheduled run.
+The audit writes the release catalog to its report directory and tests every
+entry in graph and strict numeric modes. The checked-in catalog supplies the
+baseline and curated metadata. The Actions artifact contains the manifest,
+individual results, logs, and a summary of native schema changes against that
+baseline. A complete report can include failed or skipped overloads.
+An invalid result status makes the audit incomplete. The diagnostics list the
+affected overloads and display the coverage rate as N/A. Infrastructure
+errors and incomplete results are retried on a later scheduled run.
 
 Scheduled runs skip an already published release while the checked-in catalog
 still matches its release summary. Otherwise they reuse the newest complete

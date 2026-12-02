@@ -37,7 +37,8 @@ except Exception:
     pass
 from buddy.compiler.frontend import DynamoCompiler
 from buddy.compiler.ops import tosa
-from torch._dynamo.exc import RestartAnalysis
+from buddy_mlir.ir import MLIRError
+from torch._dynamo.exc import BackendCompilerFailed, RestartAnalysis
 from torch._inductor.decomposition import decompositions as inductor_decomp
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -1591,10 +1592,8 @@ def _is_backend_failure(error: BaseException) -> bool:
         if id(current) in seen:
             continue
         seen.add(id(current))
-        if any(
-            cls.__name__
-            in ("BackendCompilerFailed", "MLIRError", "_BackendImportFailure")
-            for cls in type(current).__mro__
+        if isinstance(
+            current, (BackendCompilerFailed, MLIRError, _BackendImportFailure)
         ):
             return True
         for attr in ("__cause__", "__context__", "inner_exception", "orig_exc"):

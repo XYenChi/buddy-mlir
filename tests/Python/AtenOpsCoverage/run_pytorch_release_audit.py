@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -65,6 +64,10 @@ def schema_changes(previous: list[dict], current: list[dict]) -> dict:
     }
 
 
+class InvalidCoverageStatuses(RuntimeError):
+    """Indicates that the audit contains invalid operator result statuses."""
+
+
 def verify_coverage(
     records, manifest, expected, mode, catalog_sha256, returncode, torch_version
 ) -> dict:
@@ -79,6 +82,11 @@ def verify_coverage(
         raise RuntimeError(f"{mode} coverage manifest did not match this audit")
 
     summary, expected_exit = evaluate_records(records, expected)
+    if count := summary.get("invalid_status_count"):
+        raise InvalidCoverageStatuses(
+            f"{mode.capitalize()} coverage contains {count} invalid result statuses. "
+            f"Strict JIT value coverage is N/A. See {mode}.log for details."
+        )
     if (
         summary["strict_jit_value_percent"] is None
         or sum(summary[key] for key in ("pass", "fail", "skip"))
@@ -124,30 +132,31 @@ def run_logged(argv: list[str], log: Path) -> int:
     return result.returncode
 
 
-def write_step_summary(report: dict) -> None:
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary is None:
-        return
+def _append_step_summary(markdown: str) -> None:
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a", encoding="utf-8") as output:
+            output.write(markdown)
 
+
+def write_step_summary(report: dict) -> None:
     graph = report["coverage"]["graph"]
     numeric = report["coverage"]["numeric"]
     native = report["native_schema_changes"]
-    with Path(summary).open("a", encoding="utf-8") as output:
-        output.write(
-            f"## PyTorch {report['pytorch_tag']} ATen coverage\n\n"
-            "| Check | Pass | Fail | Skip | Selected |\n"
-            "| --- | ---: | ---: | ---: | ---: |\n"
-            f"| Graph | {graph['pass']} | {graph['fail']} | "
-            f"{graph['skip']} | {graph['expected']} |\n"
-            f"| Strict numeric run | {numeric['pass']} | {numeric['fail']} | "
-            f"{numeric['skip']} | {numeric['expected']} |\n\n"
-            f"Strict JIT value coverage is **{numeric['strict_jit_value_pass']}/"
-            f"{numeric['expected']} ({numeric['strict_jit_value_percent']:.2f}%)**. "
-            "Skips stay in the denominator.\n\n"
-            f"Compared with the checked-in native schemas, this release adds "
-            f"{len(native['added'])}, removes {len(native['removed'])}, and "
-            f"changes {len(native['changed'])} overloads.\n"
-        )
+    _append_step_summary(
+        f"## PyTorch {report['pytorch_tag']} ATen coverage\n\n"
+        "| Check | Pass | Fail | Skip | Selected |\n"
+        "| --- | ---: | ---: | ---: | ---: |\n"
+        f"| Graph | {graph['pass']} | {graph['fail']} | "
+        f"{graph['skip']} | {graph['expected']} |\n"
+        f"| Strict numeric run | {numeric['pass']} | {numeric['fail']} | "
+        f"{numeric['skip']} | {numeric['expected']} |\n\n"
+        f"Strict JIT value coverage is **{numeric['strict_jit_value_pass']}/"
+        f"{numeric['expected']} ({numeric['strict_jit_value_percent']:.2f}%)**. "
+        "Skips stay in the denominator.\n\n"
+        f"Compared with the checked-in native schemas, this release adds "
+        f"{len(native['added'])}, removes {len(native['removed'])}, and "
+        f"changes {len(native['changed'])} overloads.\n"
+    )
 
 
 def main() -> int:
@@ -194,14 +203,17 @@ def main() -> int:
             str(args.pytorch_source.resolve()),
             "--pytorch-revision",
             args.pytorch_revision,
+            "--out-dir",
+            str(out),
         ],
         log,
     ):
         raise RuntimeError(f"Catalog generation failed. See {log}")
 
-    catalog = read_json(CATALOG)
+    catalog_path = out / CATALOG.name
+    catalog = read_json(catalog_path)
     expected = catalog_names(catalog)
-    source = read_json(SUITE / "aten_coverage_catalog_source.json")
+    source = read_json(out / "aten_coverage_catalog_source.json")
     if source["pytorch_revision"] != args.pytorch_revision:
         raise RuntimeError("Generated catalog did not use the release revision")
     native = source["pytorch_native_overloads"]
@@ -210,8 +222,6 @@ def main() -> int:
         raise RuntimeError(
             "Catalog provenance did not account for every overload"
         )
-    for name in CATALOG_FILES:
-        shutil.copyfile(SUITE / name, out / name)
     catalog_hashes = catalog_file_hashes(out)
     catalog_sha256 = catalog_hashes[CATALOG.name]
 
@@ -223,6 +233,8 @@ def main() -> int:
             [
                 sys.executable,
                 str(SUITE / "run_aten_coverage.py"),
+                "--catalog",
+                str(catalog_path),
                 "--scope",
                 "all",
                 "--mode",
@@ -236,15 +248,19 @@ def main() -> int:
             ],
             out / f"{mode}.log",
         )
-        modes[mode] = verify_coverage(
-            read_json(rows_path),
-            read_json(manifest_path),
-            expected,
-            mode,
-            catalog_sha256,
-            exit_code,
-            version,
-        )
+        try:
+            modes[mode] = verify_coverage(
+                read_json(rows_path),
+                read_json(manifest_path),
+                expected,
+                mode,
+                catalog_sha256,
+                exit_code,
+                version,
+            )
+        except InvalidCoverageStatuses as error:
+            _append_step_summary(f"## Incomplete ATen audit\n\n{error}\n")
+            raise
 
     verify_matching_manifests(out)
     report = {

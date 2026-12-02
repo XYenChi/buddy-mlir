@@ -113,7 +113,13 @@ def _write_json(path: Path, data: object) -> None:
         output.write("\n")
 
 
-def refresh(source: Path, revision: str, suite: Path = SUITE) -> None:
+def refresh(
+    source: Path,
+    revision: str,
+    suite: Path = SUITE,
+    *,
+    out_dir: Path | None = None,
+) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Expected the full 40-character PyTorch commit SHA")
     if not (source / "torchgen" / "gen.py").is_file():
@@ -172,11 +178,13 @@ def refresh(source: Path, revision: str, suite: Path = SUITE) -> None:
         ],
         PROVENANCE: provenance,
     }
-    with TemporaryDirectory(dir=suite) as stage:
+    destination = suite if out_dir is None else out_dir
+    destination.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination) as stage:
         for name, payload in outputs.items():
             _write_json(Path(stage) / name, payload)
         for name in outputs:
-            (Path(stage) / name).replace(suite / name)
+            (Path(stage) / name).replace(destination / name)
     print(
         f"ATen catalog: {len(rows)} overloads, {len(counts)} operator names, "
         f"{len(schemas)} PyTorch native, {len(rows) - len(schemas)} legacy fixtures"
@@ -187,8 +195,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pytorch-source", type=Path, required=True)
     parser.add_argument("--pytorch-revision", required=True)
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        help="Write generated catalog files here; defaults to refreshing this suite in place.",
+    )
     args = parser.parse_args()
-    refresh(args.pytorch_source.resolve(), args.pytorch_revision)
+    refresh(
+        args.pytorch_source.resolve(),
+        args.pytorch_revision,
+        out_dir=args.out_dir.resolve() if args.out_dir is not None else None,
+    )
     return 0
 
 

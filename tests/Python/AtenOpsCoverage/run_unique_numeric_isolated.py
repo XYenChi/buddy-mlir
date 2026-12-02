@@ -23,6 +23,7 @@ from coverage_reporting import (
     evaluate_records,
     make_manifest,
     prepare_result_file,
+    print_coverage_summary,
     result_manifest_path,
     result_record,
 )
@@ -127,10 +128,8 @@ def _run_worker(name: str) -> dict:
         with contextlib.suppress(ValueError):
             record = json.loads(last)
             status = record.get("status")
-            if (
-                record.get("name") == name
-                and status in ("pass", "skip", "fail")
-                and proc.returncode == int(status == "fail")
+            if record.get("name") == name and proc.returncode == int(
+                status == "fail"
             ):
                 return record
     # A record is only complete when the worker exits with its expected status.
@@ -151,7 +150,7 @@ def _summarize(
         if line.strip()
     ]
     summary, exit_code = evaluate_records(recs, selected, minimum)
-    print("OVERLOAD_EVIDENCE_SUMMARY " + json.dumps(summary, sort_keys=True))
+    print_coverage_summary(summary)
     return exit_code
 
 

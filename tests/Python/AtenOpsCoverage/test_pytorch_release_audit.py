@@ -2,15 +2,19 @@
 
 """Regression tests for release audit and publication."""
 
+import hashlib
 import json
 import os
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import detect_pytorch_release as detect
+import generate_aten_coverage_catalog as generator
+import run_pytorch_release_audit as audit
 from coverage_reporting import RESULT_SCHEMA_VERSION
 from publish_pytorch_release_audit import prepare_publication
 from run_pytorch_release_audit import (
@@ -269,6 +273,324 @@ class ReleaseAuditTests(unittest.TestCase):
                 "changed": ["add.default"],
             },
         )
+
+
+class ReleaseAuditOutputTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.suite = self.root / "suite"
+        self.suite.mkdir()
+        self.source = self.root / "pytorch"
+        for name in (
+            "torchgen/gen.py",
+            generator.NATIVE_FUNCTIONS,
+            generator.TAGS,
+        ):
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# source fixture\n", encoding="utf-8")
+        (self.source / ".git").mkdir()
+        self.revision = "a" * 40
+        self.baseline = [
+            {
+                "op": "existing",
+                "overload": "Tensor",
+                "schema": "aten::existing.Tensor(Tensor self) -> Tensor",
+                "schema_origin": "pytorch_native",
+                "notes": "view_like",
+                "has_decomp": True,
+                "devices": "cpu",
+                "dtypes": ["float32"],
+            },
+            {
+                "op": "old",
+                "overload": "default",
+                "schema": "legacy fixture",
+                "schema_origin": "legacy_fixture",
+                "notes": "fixture metadata",
+            },
+        ]
+        for name, data in zip(
+            CATALOG_FILES,
+            (
+                self.baseline,
+                [
+                    {"op": "existing", "overload_count": 1},
+                    {"op": "old", "overload_count": 1},
+                ],
+                {"pytorch_revision": "b" * 40},
+            ),
+        ):
+            (self.suite / name).write_text(json.dumps(data) + "\n")
+        (self.suite / "test_aten_coverage_batch_000.py").write_text(
+            'OPS = ["existing.Tensor", "old.default"]\n'
+        )
+        self.before = {
+            path.name: path.read_bytes() for path in self.suite.iterdir()
+        }
+        self.schemas = {
+            "existing.Tensor": "aten::existing.Tensor(Tensor self, Tensor other) -> Tensor",
+            "new.default": "aten::new(Tensor self) -> Tensor",
+        }
+        self.commands = []
+
+    def check_output(self, argv, **kwargs):
+        if "-C" in argv:
+            return "" if "status" in argv else self.revision + "\n"
+        return "c" * 40 + "\n"
+
+    def assert_checkout_unchanged(self):
+        self.assertEqual(
+            {path.name: path.read_bytes() for path in self.suite.iterdir()},
+            self.before,
+        )
+
+    def generate(self, out=None):
+        with (
+            patch.object(
+                generator.subprocess, "check_output", self.check_output
+            ),
+            patch.object(
+                generator, "_read_native_schemas", return_value=self.schemas
+            ),
+        ):
+            generator.refresh(
+                self.source, self.revision, self.suite, out_dir=out
+            )
+
+    def test_generator_redirects_outputs_and_preserves_metadata(self):
+        output = self.root / "generated"
+        self.generate(output)
+        self.assert_checkout_unchanged()
+        self.assertEqual(
+            {path.name for path in output.iterdir()}, set(CATALOG_FILES)
+        )
+        rows = read_json(output / CATALOG_FILES[0])
+        by_name = {f"{row['op']}.{row['overload']}": row for row in rows}
+        self.assertEqual(set(by_name), {*self.schemas, "old.default"})
+        for key, value in self.baseline[0].items():
+            if key != "schema":
+                self.assertEqual(by_name["existing.Tensor"][key], value)
+        self.assertEqual(
+            by_name["existing.Tensor"]["schema"],
+            self.schemas["existing.Tensor"],
+        )
+        self.assertEqual(by_name["old.default"], self.baseline[1])
+        self.assertEqual(
+            read_json(output / CATALOG_FILES[2])["pytorch_revision"],
+            self.revision,
+        )
+
+    def test_generator_default_still_refreshes_the_suite_in_place(self):
+        self.generate()
+        self.assertNotEqual(
+            (self.suite / CATALOG_FILES[0]).read_bytes(),
+            self.before[CATALOG_FILES[0]],
+        )
+        self.assertIn(
+            "new.default",
+            catalog_names(read_json(self.suite / CATALOG_FILES[0])),
+        )
+
+    def test_failed_generation_does_not_modify_checkout_or_publish_partial_files(
+        self,
+    ):
+        output = self.root / "failed"
+        write_json = generator._write_json
+
+        def fail_second_file(path, data):
+            if path.name == CATALOG_FILES[1]:
+                raise OSError("fixture write failure")
+            write_json(path, data)
+
+        with (
+            patch.object(
+                generator, "_write_json", side_effect=fail_second_file
+            ),
+            self.assertRaisesRegex(OSError, "fixture write failure"),
+        ):
+            self.generate(output)
+        self.assert_checkout_unchanged()
+        self.assertEqual(list(output.iterdir()), [])
+
+    def test_generator_cli_accepts_an_independent_output_directory(self):
+        output = self.root / "generated"
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "generate",
+                    "--pytorch-source",
+                    str(self.source),
+                    "--pytorch-revision",
+                    self.revision,
+                    "--out-dir",
+                    str(output),
+                ],
+            ),
+            patch.object(generator, "refresh") as refresh_catalog,
+        ):
+            self.assertEqual(generator.main(), 0)
+        refresh_catalog.assert_called_once_with(
+            self.source, self.revision, out_dir=output
+        )
+
+    def run_audit(self, output, failure=None):
+        version = "2.15.0+cpu"
+
+        def logged(argv, log):
+            self.commands.append(argv)
+            log.write_text("fixture command\n")
+            if Path(argv[1]).name == "generate_aten_coverage_catalog.py":
+                self.assertEqual(
+                    Path(argv[argv.index("--out-dir") + 1]), output
+                )
+                if failure == "generation":
+                    return 1
+                self.generate(output)
+                return 0
+            mode = argv[argv.index("--mode") + 1]
+            if failure == mode:
+                raise RuntimeError("fixture coverage process failed")
+            catalog = Path(argv[argv.index("--catalog") + 1])
+            self.assertEqual(catalog, output / CATALOG_FILES[0])
+            expected = catalog_names(read_json(catalog))
+            manifest = {
+                "mode": mode,
+                "comparison": "strict",
+                "schema_version": RESULT_SCHEMA_VERSION,
+                "catalog_sha256": hashlib.sha256(
+                    catalog.read_bytes()
+                ).hexdigest(),
+                "torch_distribution": version,
+                "selected": sorted(expected),
+            }
+            rows = [
+                {
+                    "name": name,
+                    "status": "pass",
+                    "comparison": "strict",
+                    "schema_version": RESULT_SCHEMA_VERSION,
+                    "evidence_kind": "graph_lowering_only"
+                    if mode == "graph"
+                    else "jit_reference_value_comparison",
+                }
+                for name in sorted(expected)
+            ]
+            if failure == f"invalid_{mode}":
+                rows[0]["status"] = "PASS"
+            Path(argv[argv.index("--out-by-overload") + 1]).write_text(
+                json.dumps(rows)
+            )
+            Path(argv[argv.index("--out-manifest") + 1]).write_text(
+                json.dumps(manifest)
+            )
+            return 0
+
+        build = self.root / "build"
+        frontend = SimpleNamespace(
+            __file__=str(build / "python_packages/buddy/compiler/frontend.py")
+        )
+        torch = SimpleNamespace(
+            __version__=version,
+            __file__=str(self.root / "torch/__init__.py"),
+            version=SimpleNamespace(git_version=self.revision),
+        )
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "audit",
+                    "--pytorch-tag",
+                    "v2.15.0",
+                    "--pytorch-revision",
+                    self.revision,
+                    "--pytorch-source",
+                    str(self.source),
+                    "--out-dir",
+                    str(output),
+                ],
+            ),
+            patch.dict(
+                sys.modules,
+                {
+                    "torch": torch,
+                    "buddy": SimpleNamespace(),
+                    "buddy.compiler": SimpleNamespace(frontend=frontend),
+                },
+            ),
+            patch.dict(os.environ, {"BUDDY_MLIR_BUILD_DIR": str(build)}),
+            patch.object(audit, "SUITE", self.suite),
+            patch.object(audit, "CATALOG", self.suite / CATALOG_FILES[0]),
+            patch.object(audit, "run_logged", side_effect=logged),
+            patch.object(audit.subprocess, "check_output", self.check_output),
+            patch.object(audit, "write_step_summary"),
+        ):
+            return audit.main()
+
+    def test_audit_reads_generated_catalog_and_keeps_the_same_baseline_on_retry(
+        self,
+    ):
+        reports = []
+        for attempt in ("first", "retry"):
+            output = self.root / attempt
+            self.assertEqual(self.run_audit(output), 0)
+            self.assert_checkout_unchanged()
+            reports.append(read_json(output / "summary.json"))
+        for report in reports:
+            self.assertEqual(
+                report["baseline_catalog_files_sha256"],
+                catalog_file_hashes(self.suite),
+            )
+            self.assertEqual(
+                report["native_schema_changes"],
+                {
+                    "added": ["new.default"],
+                    "removed": [],
+                    "changed": ["existing.Tensor"],
+                },
+            )
+            self.assertEqual(
+                report["catalog"], {"overloads": 3, "native": 2, "legacy": 1}
+            )
+        self.assertEqual(len(self.commands), 6)
+
+    def test_invalid_status_reports_na_without_completing_the_audit(self):
+        for mode in ("graph", "numeric"):
+            with self.subTest(mode=mode):
+                output = self.root / f"invalid-{mode}"
+                step_summary = self.root / f"invalid-{mode}-step.md"
+                with (
+                    patch.dict(
+                        os.environ, {"GITHUB_STEP_SUMMARY": str(step_summary)}
+                    ),
+                    self.assertRaisesRegex(
+                        audit.InvalidCoverageStatuses, "N/A"
+                    ),
+                ):
+                    self.run_audit(output, f"invalid_{mode}")
+                message = step_summary.read_text()
+                self.assertIn("## Incomplete ATen audit", message)
+                self.assertIn("N/A", message)
+                self.assertIn(f"{mode.capitalize()} coverage", message)
+                self.assertFalse((output / "summary.json").exists())
+                self.assert_checkout_unchanged()
+
+    def test_audit_failure_leaves_the_checked_in_catalog_unchanged(self):
+        for failure, message in (
+            ("generation", "Catalog generation failed"),
+            ("graph", "fixture coverage process failed"),
+        ):
+            with self.subTest(failure=failure):
+                output = self.root / failure
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.run_audit(output, failure)
+                self.assert_checkout_unchanged()
+                self.assertFalse((output / "summary.json").exists())
 
 
 class ReleasePublicationTests(unittest.TestCase):

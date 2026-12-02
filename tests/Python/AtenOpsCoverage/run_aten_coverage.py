@@ -19,6 +19,7 @@ from coverage_reporting import (
     evaluate_records,
     load_curated_op_names,
     make_manifest,
+    print_coverage_summary,
     result_record,
     validate_catalog_entries,
     write_manifest,
@@ -105,7 +106,7 @@ class OverloadResult:
     name: str  # op.overload
     op: str
     overload: str
-    status: str  # pass | skip | fail
+    status: object  # Raw worker status, including invalid values.
     reason: str = ""
     evidence_kind: str = "unclassified"
     comparison: str = "legacy"
@@ -115,7 +116,7 @@ class OverloadResult:
 @dataclass(frozen=True)
 class OpAggregate:
     op: str
-    status: str  # pass | skip | fail
+    status: str  # pass | skip | fail | invalid
     pass_overload_count: int
     fail_overload_count: int
     skip_overload_count: int
@@ -173,6 +174,7 @@ def _run_isolated_batch(
                     raise RuntimeError(
                         f"Unexpected coverage worker result frame: {payload}"
                     )
+                payload.setdefault("status", None)
                 records.append(payload)
                 active = None
 
@@ -255,7 +257,9 @@ def _aggregate_by_op(
         failed = [r for r in rows if r.status == "fail"]
         skipped = [r for r in rows if r.status == "skip"]
 
-        if passed:
+        if len(passed) + len(failed) + len(skipped) != len(rows):
+            status = "invalid"
+        elif passed:
             status = "pass"
         elif failed:
             status = "fail"
@@ -483,20 +487,23 @@ def main() -> int:
             ],
         )
 
-    # Print summary.
-    passed = sum(1 for a in agg if a.status == "pass")
-    failed = sum(1 for a in agg if a.status == "fail")
-    skipped = sum(1 for a in agg if a.status == "skip")
-    total = len(agg)
-    rate = (passed / total) if total else 0.0
-    print(
-        f"UNIQUE_OP_SUMMARY pass={passed} fail={failed} skip={skipped} total={total} pass_rate={rate:.4f}"
-    )
     records = [asdict(result) for result in overload_results]
     summary, exit_code = evaluate_records(
         records, expected, args.min_jit_coverage
     )
-    print("OVERLOAD_EVIDENCE_SUMMARY " + json.dumps(summary, sort_keys=True))
+    passed = sum(1 for a in agg if a.status == "pass")
+    failed = sum(1 for a in agg if a.status == "fail")
+    skipped = sum(1 for a in agg if a.status == "skip")
+    total = len(agg)
+    rate = (
+        "N/A"
+        if summary.get("invalid_status_count")
+        else f"{(passed / total if total else 0):.4f}"
+    )
+    print(
+        f"UNIQUE_OP_SUMMARY pass={passed} fail={failed} skip={skipped} total={total} pass_rate={rate}"
+    )
+    print_coverage_summary(summary)
     if args.out_manifest:
         write_manifest(args.out_manifest, manifest)
     return exit_code

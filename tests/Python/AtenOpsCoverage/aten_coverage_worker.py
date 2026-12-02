@@ -97,7 +97,7 @@ def main() -> int:
         }
     rec = result_record(rec)
     print(json.dumps(rec), flush=True)
-    return int(rec["status"] == "fail")
+    return int(rec.get("status") == "fail")
 
 
 if __name__ == "__main__":

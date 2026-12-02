@@ -76,12 +76,18 @@ def evaluate_records(records, expected_names, minimum=None):
         raise ValueError("Numeric coverage threshold must be in [0, 100]")
     records = list(records)
     expected = set(expected_names)
-    counts = Counter(row.get("status") for row in records)
+    counts = Counter()
+    invalid_statuses = []
+    for row in records:
+        status = row.get("status")
+        if status in ("pass", "fail", "skip"):
+            counts[status] += 1
+        else:
+            invalid_statuses.append({"name": row.get("name"), "status": status})
     names = Counter(row.get("name") for row in records)
     duplicates = sorted(str(name) for name, count in names.items() if count > 1)
     missing = sorted(expected - set(names))
     extra = sorted(str(name) for name in set(names) - expected)
-    valid_statuses = {"pass", "fail", "skip"}
     numeric = sum(
         row.get("name") in expected
         and row.get("status") == "pass"
@@ -90,8 +96,10 @@ def evaluate_records(records, expected_names, minimum=None):
         and row.get("evidence_kind") == "jit_reference_value_comparison"
         for row in records
     )
-    complete = bool(expected) and not (duplicates or missing or extra)
-    # Duplicate or incomplete matrices must not inflate a rate into a gate pass.
+    complete = bool(expected) and not (
+        duplicates or missing or extra or invalid_statuses
+    )
+    # Report a rate only for a complete matrix of valid statuses.
     rate = 100 * numeric / len(expected) if complete else None
     summary = {
         "schema_version": RESULT_SCHEMA_VERSION,
@@ -111,14 +119,21 @@ def evaluate_records(records, expected_names, minimum=None):
         "extra": extra,
         "minimum": minimum,
     }
-    failed = (
-        not complete
-        or counts["fail"]
-        or any(row.get("status") not in valid_statuses for row in records)
-    )
+    if invalid_statuses:
+        summary["invalid_status_count"] = len(invalid_statuses)
+        summary["invalid_statuses"] = invalid_statuses
+    failed = not complete or bool(counts["fail"])
     if minimum is not None and (rate is None or rate < minimum):
         failed = True
     return summary, int(bool(failed))
+
+
+def print_coverage_summary(summary: dict) -> None:
+    print("OVERLOAD_EVIDENCE_SUMMARY " + json.dumps(summary, sort_keys=True))
+    if count := summary.get("invalid_status_count"):
+        print(
+            f"Strict JIT value coverage is N/A ({count} invalid result statuses)."
+        )
 
 
 def _sha256(path: Path) -> str:

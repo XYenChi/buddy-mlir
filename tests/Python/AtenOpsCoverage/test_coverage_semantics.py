@@ -92,6 +92,11 @@ def extract_runner():
             "traceback": traceback,
             "contextmanager": contextlib.contextmanager,
             "RestartAnalysis": type("RestartAnalysis", (RuntimeError,), {}),
+            # Match imported type identities without loading native packages.
+            "BackendCompilerFailed": type(
+                "BackendCompilerFailed", (RuntimeError,), {}
+            ),
+            "MLIRError": type("MLIRError", (RuntimeError,), {}),
             "torch": types.SimpleNamespace(
                 Tensor=Tensor,
                 manual_seed=lambda _: None,
@@ -192,8 +197,104 @@ class CoverageContractTests(unittest.TestCase):
             1,
         )
 
+    def test_backend_types_and_subclasses_match_through_wrappers(self):
+        for error_type in (
+            self.runner.BackendCompilerFailed,
+            self.runner.MLIRError,
+            self.runner._BackendImportFailure,
+        ):
+
+            class BackendSubclass(error_type):
+                pass
+
+            for attr in (
+                "__cause__",
+                "__context__",
+                "inner_exception",
+                "orig_exc",
+            ):
+                with self.subTest(error_type=error_type, attr=attr):
+                    original = BackendSubclass("actual backend subclass")
+                    self.assertTrue(self.runner._is_backend_failure(original))
+                    wrapper = RuntimeError("wrapper")
+                    setattr(wrapper, attr, original)
+                    self.assertTrue(self.runner._is_backend_failure(wrapper))
+
+    def test_backend_failure_chain_cycles_terminate(self):
+        first = RuntimeError("first")
+        second = RuntimeError("second")
+        first.__cause__ = second
+        second.orig_exc = first
+        self.assertFalse(self.runner._is_backend_failure(first))
+        second.inner_exception = self.runner.MLIRError("actual MLIR failure")
+        self.assertTrue(self.runner._is_backend_failure(first))
+
+    def test_unrelated_same_named_errors_use_capture_classifier(self):
+        self.runner._resolve_aten_op = lambda entry: types.SimpleNamespace(
+            _schema=object()
+        )
+        self.runner._get_inputs_for_op = lambda *args: ([], {})
+        self.runner.get_skip_reason = lambda _: ""
+        self.runner._reset_graph_break_reasons = lambda: ["graphbreak"]
+        self.runner._graph_break_count = lambda _: 1
+        self.runner._classify_import_exception = lambda *args: "template"
+        for name in (
+            "BackendCompilerFailed",
+            "MLIRError",
+            "_BackendImportFailure",
+        ):
+            with self.subTest(name=name):
+                unrelated = type(name, (RuntimeError,), {})("capture failure")
+                wrapper = RuntimeError("wrapper")
+                wrapper.__cause__ = unrelated
+                self.assertFalse(self.runner._is_backend_failure(unrelated))
+                self.assertFalse(self.runner._is_backend_failure(wrapper))
+
+                def fail_import(*args, error=wrapper, **kwargs):
+                    raise error
+
+                self.runner._import_graphs = fail_import
+                result = self.runner.run_aten_op(
+                    "probe.default", {"op": "probe"}, object(), {}
+                )
+                self.assertEqual(result.status, "skip")
+                self.assertEqual(result.reason, "dynamo_uncapturable:template")
+
+    def test_unrelated_same_named_errors_allow_export_fallback(self):
+        for name in (
+            "BackendCompilerFailed",
+            "MLIRError",
+            "_BackendImportFailure",
+        ):
+            with self.subTest(name=name):
+                unrelated = type(name, (RuntimeError,), {})("export capture")
+                wrapper = RuntimeError("wrapper")
+                wrapper.__cause__ = unrelated
+                graph = object()
+
+                class Compiler:
+                    def __init__(self, error, graph):
+                        self.error = error
+                        self.graph = graph
+                        self.fallback_called = False
+
+                    def importer_by_export(self, *args):
+                        raise self.error
+
+                    def importer(self, *args, **kwargs):
+                        self.fallback_called = True
+                        return [self.graph]
+
+                compiler = Compiler(wrapper, graph)
+                graphs, _, reason = self.runner._import_graphs(
+                    lambda: None, [], {}, None, compiler, prefer_export=True
+                )
+                self.assertTrue(compiler.fallback_called)
+                self.assertEqual(graphs, [graph])
+                self.assertEqual(reason, "")
+
     def test_graph_backend_error_is_fail_even_with_graphbreak_or_template(self):
-        backend = type("BackendCompilerFailed", (RuntimeError,), {})
+        backend = self.runner.BackendCompilerFailed
         original = backend("missing compiler mapping")
         wrapper = RuntimeError("wrapped")
         wrapper.__cause__ = original
@@ -217,7 +318,7 @@ class CoverageContractTests(unittest.TestCase):
         self.assertTrue(result.reason.startswith("import_backend:"))
 
     def test_export_backend_failure_does_not_fall_back(self):
-        backend = type("BackendCompilerFailed", (RuntimeError,), {})
+        backend = self.runner.BackendCompilerFailed
 
         class Compiler:
             fallback_called = False
