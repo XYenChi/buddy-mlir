@@ -1,0 +1,149 @@
+name: PyTorch release ATen coverage
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pytorch-release-aten-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      revision: ${{ steps.release.outputs.revision }}
+      artifact: ${{ steps.release.outputs.artifact }}
+      run_audit: ${{ steps.release.outputs.run_audit }}
+    steps:
+      - name: Detect the latest stable PyTorch release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(gh api repos/pytorch/pytorch/releases/latest)
+          tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' <<< "$release")
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected PyTorch release tag: $tag" >&2
+            exit 1
+          fi
+
+          ref="refs/tags/$tag"
+          refs=$(git ls-remote --exit-code https://github.com/pytorch/pytorch.git "$ref" "$ref^{}")
+          revision=$(awk -v ref="$ref" '
+            $2 == ref { sha = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled != "" ? peeled : sha) }
+          ' <<< "$refs")
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          artifact="pytorch-aten-$tag-$revision"
+          run_audit=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            branches=$(gh api --method GET --paginate \
+              "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+              -f name="$artifact" -F per_page=100 \
+              --jq '.artifacts[]
+                | select(.expired == false and
+                    .workflow_run.head_repository_id == .workflow_run.repository_id)
+                | .workflow_run.head_branch')
+            if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$branches"; then
+              echo "A complete ATen report already exists for $tag ($revision)."
+              run_audit=false
+            fi
+          fi
+
+          printf 'tag=%s\nrevision=%s\nartifact=%s\nrun_audit=%s\n' \
+            "$tag" "$revision" "$artifact" "$run_audit" >> "$GITHUB_OUTPUT"
+
+  audit:
+    name: Audit ATen on Linux x64
+    needs: detect
+    if: needs.detect.outputs.run_audit == 'true'
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 360
+    env:
+      PYTORCH_TAG: ${{ needs.detect.outputs.tag }}
+      PYTORCH_REVISION: ${{ needs.detect.outputs.revision }}
+    steps:
+      - name: Checkout Buddy-MLIR
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Checkout PyTorch schema sources
+        uses: actions/checkout@v6
+        with:
+          repository: pytorch/pytorch
+          ref: ${{ needs.detect.outputs.revision }}
+          path: pytorch-release
+          persist-credentials: false
+          sparse-checkout: |
+            torchgen
+            aten/src/ATen/native
+
+      - name: Checkout LLVM submodule
+        uses: ./.github/actions/checkout_llvm
+        with:
+          llvm-src: "$HOME/actions-runner/workspace/llvm-project"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+        with:
+          python-version: "3.12"
+          activate-environment: "true"
+          no-project: "true"
+          enable-cache: "true"
+          cache-dependency-glob: requirements.txt
+
+      - name: Pin the release's PyTorch wheel
+        run: |
+          set -euo pipefail
+          constraint="$RUNNER_TEMP/pytorch-aten-constraints.txt"
+          printf 'torch==%s\n' "${PYTORCH_TAG#v}" > "$constraint"
+          printf 'UV_CONSTRAINT=%s\n' "$constraint" >> "$GITHUB_ENV"
+
+      - name: Build Buddy-MLIR
+        uses: ./.github/actions/ci-common
+        with:
+          arch: x64
+          llvm-src: "$HOME/actions-runner/workspace/llvm-project"
+          llvm-build-root: "$HOME/actions-runner/workspace/llvm-cache"
+
+      - name: Generate and audit the release catalog
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          export BUDDY_MLIR_BUILD_DIR="$PWD/build"
+          export LLVM_MLIR_BUILD_DIR="$LLVM_BUILD_DIR"
+          export LLVM_LIBS_DIR="$LLVM_BUILD_DIR/lib"
+          export PYTHONPATH="$PWD/build/python_packages:$LLVM_BUILD_DIR/tools/mlir/python_packages/mlir_core"
+          export LD_LIBRARY_PATH="$LLVM_LIBS_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python tests/Python/AtenOpsCoverage/run_pytorch_release_audit.py \
+            --pytorch-tag "$PYTORCH_TAG" \
+            --pytorch-revision "$PYTORCH_REVISION" \
+            --pytorch-source pytorch-release \
+            --out-dir "$RUNNER_TEMP/pytorch-aten-report"
+
+      - name: Upload complete ATen report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.detect.outputs.artifact }}
+          path: ${{ runner.temp }}/pytorch-aten-report
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload incomplete audit diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.detect.outputs.artifact }}-incomplete-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pytorch-aten-report
+          if-no-files-found: ignore

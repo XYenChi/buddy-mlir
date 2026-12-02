@@ -34,3 +34,25 @@ that installation produces a skip
 and stays in the selected denominator. With `--scope unique`, the runner
 selects one overload per operator name. The checked-in
 `aten_coverage_by_*.json` files are historical run results.
+
+## Check new PyTorch releases in CI
+
+The PyTorch release ATen coverage workflow polls the latest stable PyTorch
+release daily. It resolves the release tag to a commit and reuses the Buddy
+Linux x64 build job with a CPU wheel constrained to that release version.
+
+The audit regenerates the catalog from that commit and tests every entry in
+graph and strict numeric modes. Its Actions artifact contains the manifest,
+individual results, logs, and a summary of native schema changes against the
+checked-in catalog. A complete report can include failed or skipped overloads.
+Infrastructure errors and incomplete results leave diagnostics and are retried
+on a later scheduled run.
+
+Scheduled runs skip a release when its complete report is still available on
+the same branch. Deleting or expiring that artifact makes the release eligible
+for another check. Use **Run workflow** in Actions to repeat the latest release
+audit regardless of existing reports.
+
+GitHub runs schedules from the default branch. The audit job needs a Linux x64
+self-hosted runner with the same environment as Buddy's build CI. Forks can
+enable Actions on their default branch and provide a matching runner.
