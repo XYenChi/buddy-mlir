@@ -1,0 +1,210 @@
+name: PyTorch ATen catalog publication smoke
+
+on:
+  push:
+    branches: [codex/pytorch-aten-publish-smoke-20261202]
+    paths:
+      - .github/workflows/pytorch-aten-publish-smoke.yml
+      - .github/ci/pytorch_aten_publish_smoke.py
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      revision: ${{ steps.release.outputs.revision }}
+      artifact: ${{ steps.release.outputs.artifact }}
+      run_audit: ${{ steps.release.outputs.run_audit }}
+      report_run_id: ${{ steps.release.outputs.report_run_id }}
+    steps:
+      - name: Detect the latest stable PyTorch release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(gh api repos/pytorch/pytorch/releases/latest)
+          tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' <<< "$release")
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected PyTorch release tag: $tag" >&2
+            exit 1
+          fi
+
+          ref="refs/tags/$tag"
+          refs=$(git ls-remote --exit-code https://github.com/pytorch/pytorch.git "$ref" "$ref^{}")
+          revision=$(awk -v ref="$ref" '
+            $2 == ref { sha = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled != "" ? peeled : sha) }
+          ' <<< "$refs")
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          artifact="pytorch-aten-$tag-$revision-publish-smoke"
+          report_run_id=
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            reports=$(gh api --method GET --paginate \
+              "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+              -f name="$artifact" -F per_page=100 \
+              --jq '.artifacts[]
+                | select(.expired == false and
+                    .workflow_run.head_repository_id == .workflow_run.repository_id)
+                | [.workflow_run.id, .workflow_run.head_branch] | @tsv')
+            while IFS=$'\t' read -r run_id branch; do
+              [[ "$branch" == "$GITHUB_REF_NAME" ]] || continue
+              [[ "$run_id" =~ ^[0-9]+$ ]]
+              run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id")
+              if jq -e --arg workflow "$GITHUB_WORKFLOW_REF" --arg repo "$GITHUB_REPOSITORY" '
+                select(.status == "completed" and
+                  (.event == "schedule" or .event == "workflow_dispatch"))
+                | ($repo + "/" + (.path | split("@")[0]) + "@refs/heads/" + .head_branch) == $workflow
+              ' <<< "$run" > /dev/null; then
+                report_run_id=$run_id
+                echo "A complete ATen report already exists for $tag ($revision)."
+                break
+              fi
+            done <<< "$reports"
+          fi
+          run_audit=true
+          if [[ -n "$report_run_id" ]]; then
+            run_audit=false
+          fi
+
+          printf 'tag=%s\nrevision=%s\nartifact=%s\nrun_audit=%s\nreport_run_id=%s\n' \
+            "$tag" "$revision" "$artifact" "$run_audit" "$report_run_id" >> "$GITHUB_OUTPUT"
+
+  audit:
+    name: Generate the release catalog and publication fixture
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTORCH_TAG: ${{ needs.detect.outputs.tag }}
+      PYTORCH_REVISION: ${{ needs.detect.outputs.revision }}
+    steps:
+      - name: Checkout Buddy-MLIR
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Checkout detected PyTorch release sources
+        uses: actions/checkout@v6
+        with:
+          repository: pytorch/pytorch
+          ref: ${{ needs.detect.outputs.revision }}
+          path: pytorch-release
+          persist-credentials: false
+          sparse-checkout: |
+            torchgen
+            aten/src/ATen/native
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+        with:
+          python-version: "3.12"
+          activate-environment: "true"
+          no-project: "true"
+
+      - name: Install the detected official CPU wheel
+        run: |
+          set -euo pipefail
+          constraint="$RUNNER_TEMP/pytorch-smoke-constraints.txt"
+          printf 'torch==%s\n' "${PYTORCH_TAG#v}" > "$constraint"
+          export UV_CONSTRAINT="$constraint"
+          uv pip install --torch-backend cpu torch PyYAML
+
+      - name: Generate a real release catalog and synthetic coverage fixture
+        run: |
+          set -euo pipefail
+          suite=tests/Python/AtenOpsCoverage
+          python "$suite/test_pytorch_release_audit.py"
+          PYTHONPATH="$suite" python .github/ci/pytorch_aten_publish_smoke.py \
+            "$RUNNER_TEMP/pytorch-aten-report"
+
+      - name: Upload the publication smoke report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.detect.outputs.artifact }}
+          path: ${{ runner.temp }}/pytorch-aten-report
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Open a PR with the release catalog
+    needs: [detect, audit]
+    if: >-
+      !cancelled() &&
+      github.repository == 'XYenChi/buddy-mlir' &&
+      github.ref_name == 'codex/pytorch-aten-publish-smoke-20261202' &&
+      needs.detect.result == 'success' &&
+      (needs.audit.result == 'success' ||
+        (needs.audit.result == 'skipped' && needs.detect.outputs.report_run_id != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout the isolated test base
+        uses: actions/checkout@v6
+        with:
+          ref: codex/pytorch-aten-publish-smoke-20261202
+          persist-credentials: false
+
+      - name: Download the complete ATen report
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.detect.outputs.artifact }}
+          path: ${{ runner.temp }}/pytorch-aten-report
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.detect.outputs.report_run_id || github.run_id }}
+
+      - name: Prepare the catalog and release summary
+        env:
+          PYTORCH_TAG: ${{ needs.detect.outputs.tag }}
+          PYTORCH_REVISION: ${{ needs.detect.outputs.revision }}
+        run: |
+          python3 tests/Python/AtenOpsCoverage/publish_pytorch_release_audit.py \
+            --pytorch-tag "$PYTORCH_TAG" \
+            --pytorch-revision "$PYTORCH_REVISION" \
+            "$RUNNER_TEMP/pytorch-aten-report"
+
+      - name: Create or update the ATen release PR
+        id: open-pr
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.PAT_TOKEN || github.token }}
+          base: codex/pytorch-aten-publish-smoke-20261202
+          branch: automation/pytorch-aten-release-smoke-20261202
+          draft: true
+          delete-branch: true
+          title: "[CI smoke] Verify ATen catalog publication for PyTorch ${{ needs.detect.outputs.tag }}"
+          commit-message: "[CI smoke] Verify ATen catalog publication for PyTorch ${{ needs.detect.outputs.tag }}"
+          body: |
+            This draft verifies automatic PR creation on an isolated fork branch.
+            It contains the official release catalog and synthetic coverage records.
+            The coverage counts are test inputs only. Do not merge this draft.
+
+            - PyTorch release: [${{ needs.detect.outputs.tag }}](https://github.com/pytorch/pytorch/releases/tag/${{ needs.detect.outputs.tag }})
+            - Source revision: `${{ needs.detect.outputs.revision }}`
+            - Full graph and numeric results: [ATen audit run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ needs.detect.outputs.report_run_id || github.run_id }})
+
+            The checked-in summary records the schema changes and coverage of this release.
+          add-paths: |
+            tests/Python/AtenOpsCoverage/aten_coverage_catalog.json
+            tests/Python/AtenOpsCoverage/aten_coverage_unique_ops.json
+            tests/Python/AtenOpsCoverage/aten_coverage_catalog_source.json
+            tests/Python/AtenOpsCoverage/aten_release_summary.json
+
+      - name: Record the pull request information
+        env:
+          PR_URL: ${{ steps.open-pr.outputs.pull-request-url }}
+          PR_OPERATION: ${{ steps.open-pr.outputs.pull-request-operation }}
+        run: |
+          set -euo pipefail
+          test -n "$PR_URL"
+          printf 'PR %s: %s\n' "$PR_OPERATION" "$PR_URL" | tee -a "$GITHUB_STEP_SUMMARY"
