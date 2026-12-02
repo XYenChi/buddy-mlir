@@ -1,9 +1,12 @@
-name: PyTorch release ATen coverage
+name: PyTorch release ATen coverage smoke
 
 on:
   schedule:
     - cron: "17 2 * * *"
   workflow_dispatch:
+  push:
+    branches: [codex/pytorch-release-aten-ci-smoke-20261202]
+    paths: [.github/workflows/pytorch-aten-release.yml]
 
 permissions:
   contents: read
@@ -46,7 +49,7 @@ jobs:
           [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
           artifact="pytorch-aten-$tag-$revision"
           run_audit=true
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == push ]]; then
             branches=$(gh api --method GET --paginate \
               "repos/$GITHUB_REPOSITORY/actions/artifacts" \
               -f name="$artifact" -F per_page=100 \
@@ -66,7 +69,7 @@ jobs:
   audit:
     name: Audit ATen on Linux x64
     needs: detect
-    if: needs.detect.outputs.run_audit == 'true'
+    if: needs.detect.outputs.run_audit == 'true' && github.event_name != 'push'
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 360
     env:
@@ -147,3 +150,95 @@ jobs:
           name: ${{ needs.detect.outputs.artifact }}-incomplete-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pytorch-aten-report
           if-no-files-found: ignore
+
+  hosted-smoke:
+    name: Smoke test release detection and catalog on GitHub-hosted Linux
+    needs: detect
+    if: github.event_name == 'push' && needs.detect.outputs.run_audit == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTORCH_TAG: ${{ needs.detect.outputs.tag }}
+      PYTORCH_REVISION: ${{ needs.detect.outputs.revision }}
+    steps:
+      - name: Checkout Buddy-MLIR
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Checkout detected PyTorch release sources
+        uses: actions/checkout@v6
+        with:
+          repository: pytorch/pytorch
+          ref: ${{ needs.detect.outputs.revision }}
+          path: pytorch-release
+          persist-credentials: false
+          sparse-checkout: |
+            torchgen
+            aten/src/ATen/native
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+        with:
+          python-version: "3.12"
+          activate-environment: "true"
+          no-project: "true"
+
+      - name: Install the detected official CPU wheel
+        run: |
+          set -euo pipefail
+          constraint="$RUNNER_TEMP/pytorch-smoke-constraints.txt"
+          printf 'torch==%s\n' "${PYTORCH_TAG#v}" > "$constraint"
+          export UV_CONSTRAINT="$constraint"
+          uv pip install --torch-backend cpu torch PyYAML
+
+      - name: Generate and validate the release catalog
+        run: |
+          set -euo pipefail
+          suite=tests/Python/AtenOpsCoverage
+          out="$RUNNER_TEMP/pytorch-aten-smoke"
+          mkdir -p "$out"
+          test "$(git -C pytorch-release rev-parse HEAD)" = "$PYTORCH_REVISION"
+          python "$suite/generate_aten_coverage_catalog.py" \
+            --pytorch-source pytorch-release --pytorch-revision "$PYTORCH_REVISION"
+          python "$suite/test_pytorch_release_audit.py"
+          python "$suite/test_catalog_refresh.py"
+          python "$suite/test_coverage_semantics.py"
+          python - "$suite" "$out" <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          import torch
+
+          suite, out = map(Path, sys.argv[1:])
+          metadata = json.loads((suite / "aten_coverage_catalog_source.json").read_text())
+          rows = json.loads((suite / "aten_coverage_catalog.json").read_text())
+          version = str(torch.__version__)
+          assert version.split("+", 1)[0] == os.environ["PYTORCH_TAG"].removeprefix("v")
+          assert version.endswith("+cpu") and torch.version.cuda is None, version
+          assert metadata["pytorch_revision"] == os.environ["PYTORCH_REVISION"]
+          assert len(rows) == len({(row["op"], row["overload"]) for row in rows})
+          assert len(rows) == metadata["pytorch_native_overloads"] + metadata["legacy_fixture_overloads"]
+          report = {
+              "release": os.environ["PYTORCH_TAG"],
+              "revision": os.environ["PYTORCH_REVISION"],
+              "torch": version,
+              "torch_git_revision": torch.version.git_version,
+              "catalog_entries": len(rows),
+              **metadata,
+          }
+          output = json.dumps(report, indent=2) + "\n"
+          (out / "smoke-summary.json").write_text(output)
+          print(output)
+          PYTHON
+          cp "$suite/aten_coverage_catalog_source.json" "$out/"
+
+      - name: Upload hosted smoke report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.detect.outputs.artifact }}-hosted-smoke
+          path: ${{ runner.temp }}/pytorch-aten-smoke
+          retention-days: 7
+          if-no-files-found: error
