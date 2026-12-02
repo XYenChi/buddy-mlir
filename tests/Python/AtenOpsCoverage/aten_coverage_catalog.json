@@ -1230,16 +1230,6 @@
     "schema_origin": "pytorch_native"
   },
   {
-    "op": "_cudnn_attention_forward_no_dropout_inplace",
-    "overload": "default",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_cudnn_attention_forward_no_dropout_inplace(Tensor(a!) out, Tensor query, Tensor key, Tensor value, Tensor cum_seq_q, Tensor? cum_seq_k, SymInt max_q, SymInt max_k, bool is_causal=False, *, float? scale=None, Tensor? seqused_k=None, Tensor? block_table=None) -> Tensor logsumexp",
-    "schema_origin": "pytorch_native"
-  },
-  {
     "op": "_cudnn_ctc_loss",
     "overload": "Tensor",
     "has_decomp": null,
@@ -1846,7 +1836,7 @@
     "devices": "unspecified",
     "dtypes": "unknown",
     "notes": "",
-    "schema": "aten::_flash_attention_backward(Tensor grad_out, Tensor query, Tensor key, Tensor value, Tensor out, Tensor logsumexp, Tensor cum_seq_q, Tensor cum_seq_k, SymInt max_q, SymInt max_k, float dropout_p, bool is_causal, Tensor rng_state, Tensor unused, *, float? scale=None, SymInt? window_size_left=None, SymInt? window_size_right=None, Tensor? grad_logsumexp=None) -> (Tensor, Tensor, Tensor)",
+    "schema": "aten::_flash_attention_backward(Tensor grad_out, Tensor query, Tensor key, Tensor value, Tensor out, Tensor logsumexp, Tensor cum_seq_q, Tensor cum_seq_k, SymInt max_q, SymInt max_k, float dropout_p, bool is_causal, Tensor rng_state, Tensor unused, *, float? scale=None, SymInt? window_size_left=None, SymInt? window_size_right=None) -> (Tensor, Tensor, Tensor)",
     "schema_origin": "pytorch_native"
   },
   {
@@ -4570,16 +4560,6 @@
     "schema_origin": "pytorch_native"
   },
   {
-    "op": "_grouped_mm",
-    "overload": "out",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_grouped_mm.out(Tensor self, Tensor mat2, Tensor? offs=None, Tensor? bias=None, ScalarType? out_dtype=None, *, Tensor(a!) out) -> Tensor(a!)",
-    "schema_origin": "pytorch_native"
-  },
-  {
     "op": "_has_compatible_shallow_copy_type",
     "overload": "default",
     "has_decomp": null,
@@ -5950,56 +5930,6 @@
     "schema_origin": "pytorch_native"
   },
   {
-    "op": "_philox_randint",
-    "overload": "default",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_philox_randint(Tensor self, Tensor key, int? low=None, int? high=None) -> Tensor",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_philox_randint",
-    "overload": "out",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_philox_randint.out(Tensor self, Tensor key, int? low=None, int? high=None, *, Tensor(a!) out) -> Tensor(a!)",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_philox_randint_",
-    "overload": "default",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_philox_randint_(Tensor(a!) self, Tensor key, int? low=None, int? high=None) -> Tensor(a!)",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_philox_uniform",
-    "overload": "Tensor",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_philox_uniform.Tensor(Tensor self, Tensor key, Tensor low, Tensor high) -> Tensor",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_philox_uniform",
-    "overload": "Tensor_out",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_philox_uniform.Tensor_out(Tensor self, Tensor key, Tensor low, Tensor high, *, Tensor(a!) out) -> Tensor(a!)",
-    "schema_origin": "pytorch_native"
-  },
-  {
     "op": "_philox_uniform",
     "overload": "default",
     "has_decomp": null,
@@ -6017,16 +5947,6 @@
     "dtypes": "unknown",
     "notes": "",
     "schema": "aten::_philox_uniform.out(Tensor self, Tensor key, float low=0, float high=1, *, Tensor(a!) out) -> Tensor(a!)",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_philox_uniform_",
-    "overload": "Tensor",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_philox_uniform_.Tensor(Tensor(a!) self, Tensor key, Tensor low, Tensor high) -> Tensor(a!)",
     "schema_origin": "pytorch_native"
   },
   {
@@ -6097,26 +6017,6 @@
     "dtypes": "unknown",
     "notes": "",
     "schema": "aten::_propagate_xla_data(Tensor input, Tensor output) -> ()",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_quantize_tensor",
-    "overload": "default",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_quantize_tensor(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False) -> Tensor[]",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_quantize_tensor_dual",
-    "overload": "default",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_quantize_tensor_dual(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False) -> Tensor[]",
     "schema_origin": "pytorch_native"
   },
   {
@@ -6257,36 +6157,6 @@
     "dtypes": "unknown",
     "notes": "",
     "schema": "aten::_saturate_weight_to_fp16(Tensor weight) -> Tensor",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_scaled_addmm",
-    "overload": "default",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_scaled_addmm(Tensor self, Tensor mat1, Tensor mat2, Tensor[] scale_a, int[] recipe_a, int[] swizzle_a, Tensor[] scale_b, int[] recipe_b, int[] swizzle_b, int[] contraction_dim=[], *, Scalar beta=1, Scalar alpha=1, bool use_fast_accum=False) -> Tensor",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_scaled_addmm",
-    "overload": "out",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_scaled_addmm.out(Tensor self, Tensor mat1, Tensor mat2, Tensor[] scale_a, int[] recipe_a, int[] swizzle_a, Tensor[] scale_b, int[] recipe_b, int[] swizzle_b, int[] contraction_dim=[], *, Scalar beta=1, Scalar alpha=1, bool use_fast_accum=False, Tensor(a!) out) -> Tensor(a!)",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_scaled_addmm_",
-    "overload": "default",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_scaled_addmm_(Tensor(a!) self, Tensor mat1, Tensor mat2, Tensor[] scale_a, int[] recipe_a, int[] swizzle_a, Tensor[] scale_b, int[] recipe_b, int[] swizzle_b, int[] contraction_dim=[], *, Scalar beta=1, Scalar alpha=1, bool use_fast_accum=False) -> Tensor(a!)",
     "schema_origin": "pytorch_native"
   },
   {
@@ -8067,36 +7937,6 @@
     "dtypes": "unknown",
     "notes": "",
     "schema": "aten::_upsample_bilinear2d_aa_backward.grad_input(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, bool align_corners, float? scales_h=None, float? scales_w=None, *, Tensor(a!) grad_input) -> Tensor(a!)",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_upsample_inter_area2d",
-    "overload": "default",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_upsample_inter_area2d(Tensor self, SymInt[2] output_size, float? scales_h=None, float? scales_w=None) -> Tensor",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_upsample_inter_area2d",
-    "overload": "out",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_upsample_inter_area2d.out(Tensor self, SymInt[2] output_size, float? scales_h=None, float? scales_w=None, *, Tensor(a!) out) -> Tensor(a!)",
-    "schema_origin": "pytorch_native"
-  },
-  {
-    "op": "_upsample_inter_area2d",
-    "overload": "vec",
-    "has_decomp": null,
-    "devices": "unspecified",
-    "dtypes": "unknown",
-    "notes": "",
-    "schema": "aten::_upsample_inter_area2d.vec(Tensor input, SymInt[]? output_size, float[]? scale_factors) -> Tensor",
     "schema_origin": "pytorch_native"
   },
   {
