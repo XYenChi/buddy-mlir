@@ -284,6 +284,10 @@
     "overload_count": 1
   },
   {
+    "op": "_cudnn_attention_forward_no_dropout_inplace",
+    "overload_count": 1
+  },
+  {
     "op": "_cudnn_ctc_loss",
     "overload_count": 3
   },
@@ -1280,6 +1284,14 @@
     "overload_count": 1
   },
   {
+    "op": "_philox_randint",
+    "overload_count": 2
+  },
+  {
+    "op": "_philox_randint_",
+    "overload_count": 1
+  },
+  {
     "op": "_philox_uniform",
     "overload_count": 2
   },
@@ -1349,6 +1361,14 @@
   },
   {
     "op": "_saturate_weight_to_fp16",
+    "overload_count": 1
+  },
+  {
+    "op": "_scaled_addmm",
+    "overload_count": 2
+  },
+  {
+    "op": "_scaled_addmm_",
     "overload_count": 1
   },
   {

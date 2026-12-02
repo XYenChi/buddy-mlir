@@ -1,0 +1,48 @@
+{
+  "audit_status": "complete",
+  "baseline_pytorch_revision": "5c4886908584029761b579af026dcfb627c84070",
+  "buddy_revision": "7a700f50f1afebed86577f40bdb2e4278d28be82",
+  "catalog": {
+    "legacy": 401,
+    "native": 3110,
+    "overloads": 3511
+  },
+  "catalog_files_sha256": {
+    "aten_coverage_catalog.json": "a3fe2108b27cfa47d6d7d6f51437baf9fe826926f6c9256d789044a828f6f28b",
+    "aten_coverage_catalog_source.json": "33b1f8636d35942306d8c0887c693cbb52c85350e354296ee9f7977917338ce2",
+    "aten_coverage_unique_ops.json": "183c484b7feb02d3ff88066ae70d2931b5aad2a9acdea130a51f51952519caa4"
+  },
+  "coverage": {
+    "graph": {
+      "fail": 0,
+      "pass": 0,
+      "skip": 3511
+    },
+    "numeric": {
+      "fail": 0,
+      "pass": 0,
+      "skip": 3511,
+      "strict_jit_value_pass": 0,
+      "strict_jit_value_percent": 0.0
+    }
+  },
+  "llvm_revision": "163d6a753b583aa6b216cd54da198e2769d249c6",
+  "native_schema_changes": {
+    "added": [
+      "_cudnn_attention_forward_no_dropout_inplace.default",
+      "_philox_randint.default",
+      "_philox_randint.out",
+      "_philox_randint_.default",
+      "_scaled_addmm.default",
+      "_scaled_addmm.out",
+      "_scaled_addmm_.default"
+    ],
+    "changed": [],
+    "removed": []
+  },
+  "pytorch_runtime_revision": "d0f2af8b66b20da4baa50644c0cd3f887a2eae2e",
+  "pytorch_runtime_version": "2.15.0+cpu",
+  "pytorch_source_revision": "31a77fc9c0a7c6fff15a1ff58c743f53b1a9d457",
+  "pytorch_tag": "v2.15.0",
+  "report_version": 2
+}
