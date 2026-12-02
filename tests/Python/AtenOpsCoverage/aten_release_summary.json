@@ -1,0 +1,46 @@
+{
+  "audit_status": "complete",
+  "baseline_pytorch_revision": "404b08621f3ec91f114fae44a0a2d0d867b9a3ee",
+  "buddy_revision": "20a49fdde813856db22c641f2de5cff7e9f985b1",
+  "catalog": {
+    "legacy": 401,
+    "native": 3110,
+    "overloads": 3511
+  },
+  "coverage": {
+    "graph": {
+      "fail": 0,
+      "pass": 0,
+      "skip": 3511
+    },
+    "numeric": {
+      "fail": 0,
+      "pass": 0,
+      "skip": 3511,
+      "strict_jit_value_pass": 0,
+      "strict_jit_value_percent": 0.0
+    }
+  },
+  "llvm_revision": "163d6a753b583aa6b216cd54da198e2769d249c6",
+  "native_schema_changes": {
+    "added": [],
+    "changed": [
+      "_flash_attention_backward.default"
+    ],
+    "removed": [
+      "_grouped_mm.out",
+      "_philox_uniform.Tensor",
+      "_philox_uniform.Tensor_out",
+      "_philox_uniform_.Tensor",
+      "_quantize_tensor.default",
+      "_quantize_tensor_dual.default",
+      "_upsample_inter_area2d.default",
+      "_upsample_inter_area2d.out",
+      "_upsample_inter_area2d.vec"
+    ]
+  },
+  "pytorch_runtime_revision": "d0f2af8b66b20da4baa50644c0cd3f887a2eae2e",
+  "pytorch_runtime_version": "2.15.0+cpu",
+  "pytorch_source_revision": "31a77fc9c0a7c6fff15a1ff58c743f53b1a9d457",
+  "pytorch_tag": "v2.15.0"
+}

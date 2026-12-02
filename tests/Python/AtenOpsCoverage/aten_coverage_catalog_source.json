@@ -1,9 +1,9 @@
 {
-  "pytorch_revision": "404b08621f3ec91f114fae44a0a2d0d867b9a3ee",
+  "pytorch_revision": "31a77fc9c0a7c6fff15a1ff58c743f53b1a9d457",
   "input_sha256": {
-    "aten/src/ATen/native/native_functions.yaml": "1f1beb7d144f93e1c9b57d56f3489a7b8504f6be043cf1159a9522202ae50c07",
+    "aten/src/ATen/native/native_functions.yaml": "dd78cc3d4095976ef4d2d25ae3507313a02e0b4fd073a49735b1380709896d73",
     "aten/src/ATen/native/tags.yaml": "013f0f6de0b8503050999db8f68e82bc9f1b009d9955d54dd13e6a648ca2c5c0"
   },
-  "pytorch_native_overloads": 3119,
+  "pytorch_native_overloads": 3110,
   "legacy_fixture_overloads": 401
 }
