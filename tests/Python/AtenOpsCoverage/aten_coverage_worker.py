@@ -15,6 +15,7 @@ import traceback
 from dataclasses import asdict
 from pathlib import Path
 
+from coverage_native import build_directories, worker_python_paths
 from coverage_reporting import result_record
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -24,18 +25,10 @@ REPO_ROOT = THIS_DIR.parents[2]
 def _bootstrap_pythonpath() -> None:
     os.environ.setdefault("BUDDY_OC_VALIDATE_NUMERIC", "1")
     os.environ.setdefault("BUDDY_RNG_SEED", "0")
-    buddy_build = Path(
-        os.environ.get("BUDDY_MLIR_BUILD_DIR") or REPO_ROOT / "build"
-    )
-    llvm_build = Path(
-        os.environ.get("LLVM_MLIR_BUILD_DIR") or REPO_ROOT / "llvm" / "build"
-    )
-    sys.path.insert(0, str(buddy_build / "python_packages"))
-    sys.path.insert(
-        0,
-        str(llvm_build / "tools" / "mlir" / "python_packages" / "mlir_core"),
-    )
-    sys.path.insert(0, str(THIS_DIR))
+    sys.path[0:0] = [
+        str(THIS_DIR),
+        *worker_python_paths(*build_directories(REPO_ROOT)),
+    ]
 
 
 def _run_batch(

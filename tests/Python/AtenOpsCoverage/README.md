@@ -35,6 +35,22 @@ and stays in the selected denominator. With `--scope unique`, the runner
 selects one overload per operator name. The checked-in
 `aten_coverage_by_*.json` files are historical run results.
 
+## Resume an isolated numeric run
+
+`run_unique_numeric_isolated.py` resumes from the JSONL path selected by
+`--out`. The adjacent manifest records the selected overloads, coverage
+code, and SHA-256 hashes of the selected Buddy Python frontend and native
+libraries in the Buddy, LLVM/MLIR, and PyTorch build or package locations.
+It also records resolved symlink targets and loader overrides. One launcher
+can write to a result path at a time.
+A rebuild can invalidate the manifest even when the paths and installed
+PyTorch version are unchanged.
+
+Use `--fresh` or a new `--out` path after a manifest mismatch, including a
+manifest written before native fingerprints were recorded. If an input
+changes during execution, the JSONL is retained for inspection and its
+manifest is removed to prevent accidental resume.
+
 ## Check new PyTorch releases in CI
 
 The PyTorch release ATen coverage workflow polls the latest stable PyTorch

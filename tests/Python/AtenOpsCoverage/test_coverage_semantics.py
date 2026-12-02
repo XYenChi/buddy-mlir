@@ -11,7 +11,10 @@ from __future__ import annotations
 import ast
 import contextlib
 import dataclasses
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import traceback
 import types
@@ -19,12 +22,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import run_unique_numeric_isolated as unique_cli
 from coverage_reporting import (
     RESULT_SCHEMA_VERSION,
     apply_comparison_policy,
     comparison_policy,
     evaluate_records,
     prepare_result_file,
+    result_manifest_path,
     validate_catalog_entries,
 )
 
@@ -377,6 +382,90 @@ class CoverageContractTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "manifest mismatch"):
                 prepare_result_file(output, {"comparison": "legacy"})
             self.assertEqual(output.read_text(), "new results\n")
+
+
+class NativeResumeTests(unittest.TestCase):
+    def test_changes_during_execution_leave_unbound_results(self):
+        before = {"native_build": {"libraries": {"lib.so": "before"}}}
+        after = {"native_build": {"libraries": {"lib.so": "after"}}}
+        result = {"name": "add.Tensor", "status": "pass"}
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "results.jsonl"
+            args = types.SimpleNamespace(out=output, fresh=False, jobs=1)
+            with (
+                patch.object(
+                    unique_cli, "make_manifest", side_effect=(before, after)
+                ),
+                patch.object(
+                    unique_cli, "_run_worker_safe", return_value=result
+                ),
+                self.assertRaisesRegex(RuntimeError, "Coverage inputs changed"),
+            ):
+                unique_cli._run_selected(args, ["add.Tensor"])
+            self.assertEqual(json.loads(output.read_text()), result)
+            self.assertFalse(result_manifest_path(output).exists())
+            with self.assertRaisesRegex(RuntimeError, "no v2 manifest"):
+                prepare_result_file(output, before)
+
+    def test_interruption_preserves_a_prefix_for_the_same_build(self):
+        manifest = {"native_build": {"libraries": {"lib.so": "unchanged"}}}
+        completed = {"name": "add.Tensor", "status": "skip"}
+        selected = ["add.Tensor", "mul.Tensor"]
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "results.jsonl"
+            args = types.SimpleNamespace(
+                out=output, fresh=False, jobs=1, min_jit_coverage=None
+            )
+            with patch.object(
+                unique_cli, "make_manifest", return_value=manifest
+            ):
+                with (
+                    patch.object(
+                        unique_cli,
+                        "_run_worker_safe",
+                        side_effect=[completed, KeyboardInterrupt()],
+                    ),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    unique_cli._run_selected(args, selected)
+                self.assertEqual(
+                    json.loads(result_manifest_path(output).read_text()),
+                    manifest,
+                )
+                with patch.object(
+                    unique_cli,
+                    "_run_worker_safe",
+                    return_value={"name": "mul.Tensor", "status": "skip"},
+                ) as worker:
+                    self.assertEqual(
+                        unique_cli._run_selected(args, selected), 0
+                    )
+                    worker.assert_called_once_with("mul.Tensor")
+
+    def test_output_lock_excludes_a_second_launcher(self):
+        script = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[2])\n"
+            "from run_unique_numeric_isolated import _lock_output\n"
+            "with _lock_output(Path(sys.argv[1])): pass\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "results.jsonl"
+            command = [
+                sys.executable,
+                "-c",
+                script,
+                str(output),
+                str(Path(__file__).parent),
+            ]
+            with unique_cli._lock_output(output):
+                blocked = subprocess.run(
+                    command, capture_output=True, text=True, check=False
+                )
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("Coverage output is already in use", blocked.stderr)
+            subprocess.run(command, capture_output=True, check=True)
 
 
 if __name__ == "__main__":

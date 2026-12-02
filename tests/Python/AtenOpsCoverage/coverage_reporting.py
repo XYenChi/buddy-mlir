@@ -12,8 +12,11 @@ import importlib.metadata
 import json
 import os
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
+
+from coverage_native import LOADER_DIRS, PRELOADS, native_build_fingerprint
 
 RESULT_SCHEMA_VERSION = 2
 LEGACY_COMPARISON_ENV = "BUDDY_ATEN_COVERAGE_LEGACY_COMPARE"
@@ -130,6 +133,7 @@ def make_manifest(
     code_files = (
         "aten_coverage_runner.py",
         "aten_coverage_worker.py",
+        "coverage_native.py",
         "coverage_reporting.py",
         "run_aten_coverage.py",
         "run_unique_numeric_isolated.py",
@@ -149,11 +153,13 @@ def make_manifest(
         "python": sys.version,
         "python_executable": sys.executable,
         "torch_distribution": torch_distribution,
+        "native_build": native_build_fingerprint(suite),
         "environment": {
             key: os.environ.get(key)
             for key in (
                 "PYTHONPATH",
-                "LD_LIBRARY_PATH",
+                *LOADER_DIRS,
+                *PRELOADS,
                 "BUDDY_MLIR_BUILD_DIR",
                 "LLVM_MLIR_BUILD_DIR",
                 "LLVM_LIBS_DIR",
@@ -164,7 +170,6 @@ def make_manifest(
                 "OPENBLAS_NUM_THREADS",
             )
         },
-        "limitations": "Native Buddy/LLVM and locally rebuilt torch library bytes are not fingerprinted; use a new result path after rebuilding runtimes.",
     }
     if template_paths:
         manifest["template_sha256"] = {
@@ -178,13 +183,21 @@ def make_manifest(
 
 def write_manifest(path: Path, manifest: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        temporary = Path(staging) / path.name
+        temporary.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+
+
+def result_manifest_path(path: Path) -> Path:
+    return path.with_suffix(path.suffix + ".manifest.json")
 
 
 def prepare_result_file(path: Path, manifest: dict, *, fresh=False) -> None:
-    identity_path = path.with_suffix(path.suffix + ".manifest.json")
+    identity_path = result_manifest_path(path)
     if path.exists() and not fresh:
         if not identity_path.exists():
             raise RuntimeError(
@@ -195,6 +208,7 @@ def prepare_result_file(path: Path, manifest: dict, *, fresh=False) -> None:
             raise RuntimeError(
                 "Result manifest mismatch; use --fresh or a new --out path"
             )
+        return
     elif fresh and path.exists():
         path.unlink()
     path.parent.mkdir(parents=True, exist_ok=True)

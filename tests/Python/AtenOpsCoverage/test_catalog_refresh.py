@@ -11,15 +11,17 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import aten_coverage_worker as worker
+import coverage_native as native
 import run_aten_coverage as cli
 import run_unique_numeric_isolated as unique_cli
-from coverage_reporting import make_manifest, result_record
+from coverage_reporting import make_manifest, prepare_result_file, result_record
 from generate_aten_coverage_catalog import (
     CATALOG,
     PROVENANCE,
@@ -353,6 +355,220 @@ print(json.dumps({"buddy": buddy.BUILD_ORIGIN, "mlir": mlir.BUILD_ORIGIN}))
         self.assertEqual(
             origins["pytorch_native"] + origins["legacy_fixture"], len(rows)
         )
+
+
+class NativeFingerprintTests(unittest.TestCase):
+    @contextmanager
+    def runtime(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            buddy = root / "selected buddy"
+            llvm = root / "selected llvm"
+            site = root / "selected site"
+            shadowed = root / "shadowed site"
+            runner = root / "selected runners"
+            loader = root / "loader"
+            packages = {
+                "buddy": buddy / "python_packages/buddy",
+                "buddy_mlir": buddy / "python_packages/buddy_mlir",
+                "mlir": llvm / "tools/mlir/python_packages/mlir_core/mlir",
+                "torch": site / "torch",
+            }
+            for name, package in packages.items():
+                for directory in (package, shadowed / name):
+                    directory.mkdir(parents=True)
+                    (directory / "__init__.py").write_text(
+                        'raise RuntimeError("Fingerprinting must not import this package")\n',
+                        encoding="utf-8",
+                    )
+            (packages["buddy"] / "compiler").mkdir()
+            files = {
+                "buddy_binding": packages["buddy_mlir"] / "_mlir_libs/_mlir.so",
+                "llvm_binding": packages["mlir"] / "_mlir_libs/_mlir.so",
+                "buddy_runtime": buddy / "lib/libbuddy_external_rng.so",
+                "buddy_versioned": buddy
+                / "lib/libBuddyMLIRPythonCAPI.so.24.0git",
+                "llvm_core": llvm / "lib/libMLIR.so.21.0",
+                "runner": runner / "libmlir_runner_utils.so.24.0git",
+                "torch_binding": packages["torch"] / "_C.so",
+                "torch_core": packages["torch"] / "lib/libtorch_cpu.so",
+                "torch_vendor": site / "torch.libs/libgomp.so.1",
+                "openmp": loader / "libomp.so.5",
+            }
+            ignored = [
+                shadowed / "buddy_mlir/_mlir_libs/_mlir.so",
+                shadowed / "mlir/_mlir_libs/_mlir.so",
+                shadowed / "torch/lib/libtorch_cpu.so",
+            ]
+            for library in (*files.values(), *ignored):
+                library.parent.mkdir(parents=True, exist_ok=True)
+                library.write_bytes(b"original native bytes")
+            environment = dict.fromkeys(
+                (*native.LOADER_DIRS, *native.PRELOADS), ""
+            )
+            environment.update(
+                {
+                    "BUDDY_MLIR_BUILD_DIR": str(buddy),
+                    "LLVM_MLIR_BUILD_DIR": str(llvm),
+                    "LLVM_LIBS_DIR": str(runner),
+                    "LD_LIBRARY_PATH": str(loader),
+                }
+            )
+            with (
+                patch.dict(os.environ, environment),
+                patch.object(
+                    sys, "path", [str(site), str(shadowed), *sys.path]
+                ),
+                patch.object(
+                    native.ctypes.util, "find_library", return_value=None
+                ),
+                patch(
+                    "coverage_reporting.importlib.metadata.version",
+                    return_value="2.15.0",
+                ),
+            ):
+                yield SimpleNamespace(
+                    root=root,
+                    buddy=buddy,
+                    llvm=llvm,
+                    files=files,
+                    ignored=ignored,
+                )
+
+    def manifest(self):
+        return make_manifest(SUITE, ["add.Tensor"], "numeric")
+
+    def save_result(self, output, manifest):
+        prepare_result_file(output, manifest)
+        output.write_text(
+            json.dumps(result_record({"name": "add.Tensor", "status": "pass"}))
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def assert_stale_resume(self, output, manifest):
+        contents = output.read_bytes()
+        identity = output.with_suffix(output.suffix + ".manifest.json")
+        identity_contents = identity.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "manifest mismatch"):
+            prepare_result_file(output, manifest)
+        self.assertEqual(output.read_bytes(), contents)
+        self.assertEqual(identity.read_bytes(), identity_contents)
+
+    def test_native_manifest_uses_selected_builds_and_unshadowed_packages(self):
+        with self.runtime() as runtime:
+            manifest = self.manifest()
+            fingerprint = manifest["native_build"]
+            self.assertEqual(fingerprint["buddy_build"], str(runtime.buddy))
+            self.assertEqual(fingerprint["llvm_build"], str(runtime.llvm))
+            libraries = fingerprint["libraries"]
+            for library in runtime.files.values():
+                with self.subTest(library=library):
+                    self.assertIn(str(library), libraries)
+                    self.assertEqual(
+                        libraries[str(library)]["resolved_path"],
+                        str(library.resolve()),
+                    )
+            for library in runtime.ignored:
+                self.assertNotIn(str(library), libraries)
+
+    def test_same_path_size_and_mtime_rebuilds_reject_stale_resume(self):
+        with self.runtime() as runtime:
+            for name, library in runtime.files.items():
+                with self.subTest(library=name):
+                    before = self.manifest()
+                    output = runtime.root / f"{name}.jsonl"
+                    self.save_result(output, before)
+                    previous = library.stat()
+                    library.write_bytes(b"modified native bytes")
+                    os.utime(
+                        library, ns=(previous.st_atime_ns, previous.st_mtime_ns)
+                    )
+                    self.assertEqual(library.stat().st_size, previous.st_size)
+                    self.assertEqual(
+                        library.stat().st_mtime_ns, previous.st_mtime_ns
+                    )
+                    after = self.manifest()
+                    self.assertEqual(
+                        before["code_sha256"], after["code_sha256"]
+                    )
+                    self.assertEqual(
+                        before["torch_distribution"],
+                        after["torch_distribution"],
+                    )
+                    self.assertNotEqual(
+                        before["native_build"], after["native_build"]
+                    )
+                    self.assert_stale_resume(output, after)
+
+    def test_frontend_only_rebuild_rejects_stale_resume(self):
+        with self.runtime() as runtime:
+            frontend = (
+                runtime.buddy / "python_packages/buddy/compiler/frontend.py"
+            )
+            frontend.write_text("marker = 1\n", encoding="utf-8")
+            before = self.manifest()
+            output = runtime.root / "results.jsonl"
+            self.save_result(output, before)
+            frontend.write_text("marker = 2\n", encoding="utf-8")
+            after = self.manifest()
+            self.assertEqual(
+                before["native_build"]["libraries"],
+                after["native_build"]["libraries"],
+            )
+            self.assert_stale_resume(output, after)
+
+    def test_native_library_addition_and_removal_reject_stale_resume(self):
+        with self.runtime() as runtime:
+            library = runtime.llvm / "lib/libLLVM.so.21"
+            for change in ("add", "remove"):
+                with self.subTest(change=change):
+                    before = self.manifest()
+                    output = runtime.root / f"{change}.jsonl"
+                    self.save_result(output, before)
+                    if change == "add":
+                        library.write_bytes(b"new runtime library")
+                    else:
+                        library.unlink()
+                    after = self.manifest()
+                    self.assertEqual(
+                        str(library) in after["native_build"]["libraries"],
+                        change == "add",
+                    )
+                    self.assertNotEqual(
+                        before["native_build"], after["native_build"]
+                    )
+                    self.assert_stale_resume(output, after)
+
+    def test_versioned_library_symlink_retarget_rejects_stale_resume(self):
+        with self.runtime() as runtime:
+            first = runtime.files["llvm_core"]
+            second = runtime.llvm / "lib/libMLIR.so.22.0"
+            second.write_bytes(first.read_bytes())
+            link = runtime.llvm / "lib/libMLIR.so"
+            try:
+                link.symlink_to(first.name)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"Symbolic links unavailable: {error}")
+            before = self.manifest()
+            output = runtime.root / "symlink.jsonl"
+            self.save_result(output, before)
+            self.assertEqual(
+                before["native_build"]["libraries"][str(link)]["resolved_path"],
+                str(first.resolve()),
+            )
+            link.unlink()
+            link.symlink_to(second.name)
+            after = self.manifest()
+            self.assertEqual(
+                before["native_build"]["libraries"][str(link)]["sha256"],
+                after["native_build"]["libraries"][str(link)]["sha256"],
+            )
+            self.assertEqual(
+                after["native_build"]["libraries"][str(link)]["resolved_path"],
+                str(second.resolve()),
+            )
+            self.assert_stale_resume(output, after)
 
 
 if __name__ == "__main__":

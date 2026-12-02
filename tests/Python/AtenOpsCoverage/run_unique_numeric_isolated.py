@@ -23,6 +23,7 @@ from coverage_reporting import (
     evaluate_records,
     make_manifest,
     prepare_result_file,
+    result_manifest_path,
     result_record,
 )
 
@@ -204,7 +205,44 @@ def main() -> int:
     selected = _build_op_list()
     if args.limit:
         selected = selected[: args.limit]
+    args.out = args.out.resolve()
+    with _lock_output(args.out):
+        return _run_selected(args, selected)
+
+
+@contextlib.contextmanager
+def _lock_output(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with lock_path.open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RuntimeError(
+                f"Coverage output is already in use: {path}"
+            ) from error
+        yield
+
+
+def _run_selected(args, selected: list[str]) -> int:
     manifest = make_manifest(THIS_DIR, selected, "numeric")
+    if (
+        args.out.exists()
+        and not args.fresh
+        and not manifest["native_build"]["libraries"]
+    ):
+        raise RuntimeError(
+            "No native libraries found to verify the results; "
+            "use --fresh or a new --out path"
+        )
     prepare_result_file(args.out, manifest, fresh=args.fresh)
     done = _load_done(args.out)
     todo = [n for n in selected if n not in done]
@@ -214,6 +252,28 @@ def main() -> int:
         flush=True,
     )
 
+    try:
+        _append_records(args, todo)
+    finally:
+        if todo:
+            unchanged = False
+            try:
+                unchanged = manifest == make_manifest(
+                    THIS_DIR, selected, "numeric"
+                )
+            finally:
+                if not unchanged:
+                    # A partial file may now contain rows from different builds.
+                    result_manifest_path(args.out).unlink(missing_ok=True)
+            if not unchanged:
+                raise RuntimeError(
+                    "Coverage inputs changed during execution; use --fresh or a new --out path"
+                )
+    print("DONE", flush=True)
+    return _summarize(args.out, selected, args.min_jit_coverage)
+
+
+def _append_records(args, todo: list[str]) -> None:
     if args.jobs <= 1:
         with args.out.open("a") as fout:
             for i, name in enumerate(todo, 1):
@@ -238,9 +298,6 @@ def main() -> int:
                     f"{rec['name']}",
                     flush=True,
                 )
-
-    print("DONE", flush=True)
-    return _summarize(args.out, selected, args.min_jit_coverage)
 
 
 if __name__ == "__main__":
