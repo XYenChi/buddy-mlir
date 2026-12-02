@@ -24,18 +24,16 @@ REPO_ROOT = THIS_DIR.parents[2]
 def _bootstrap_pythonpath() -> None:
     os.environ.setdefault("BUDDY_OC_VALIDATE_NUMERIC", "1")
     os.environ.setdefault("BUDDY_RNG_SEED", "0")
-    sys.path.insert(0, str(REPO_ROOT / "build" / "python_packages"))
+    buddy_build = Path(
+        os.environ.get("BUDDY_MLIR_BUILD_DIR") or REPO_ROOT / "build"
+    )
+    llvm_build = Path(
+        os.environ.get("LLVM_MLIR_BUILD_DIR") or REPO_ROOT / "llvm" / "build"
+    )
+    sys.path.insert(0, str(buddy_build / "python_packages"))
     sys.path.insert(
         0,
-        str(
-            REPO_ROOT
-            / "llvm"
-            / "build"
-            / "tools"
-            / "mlir"
-            / "python_packages"
-            / "mlir_core"
-        ),
+        str(llvm_build / "tools" / "mlir" / "python_packages" / "mlir_core"),
     )
     sys.path.insert(0, str(THIS_DIR))
 

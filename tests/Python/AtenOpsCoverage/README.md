@@ -34,3 +34,48 @@ that installation produces a skip
 and stays in the selected denominator. With `--scope unique`, the runner
 selects one overload per operator name. The checked-in
 `aten_coverage_by_*.json` files are historical run results.
+
+## Check new PyTorch releases in CI
+
+The PyTorch release ATen coverage workflow polls the latest stable PyTorch
+release daily. It resolves the release tag to a commit and reuses the Buddy
+Linux x64 build job with a CPU wheel constrained to that release version.
+
+The audit regenerates the catalog from that commit and tests every entry in
+graph and strict numeric modes. Its Actions artifact contains the manifest,
+individual results, logs, and a summary of native schema changes against the
+checked-in catalog. A complete report can include failed or skipped overloads.
+Infrastructure errors and incomplete results leave diagnostics and are retried
+on a later scheduled run.
+
+Scheduled runs skip an already published release while the checked-in catalog
+still matches its release summary. Otherwise they reuse the newest complete
+artifact for the same release, report format, branch, and baseline catalog.
+When no matching artifact is available, the release is audited again.
+Use **Run workflow** in Actions to refresh coverage for the latest release,
+including a release that was already published.
+
+GitHub runs schedules from the default branch. The audit job needs a Linux x64
+self-hosted runner with the same environment as Buddy's build CI. Forks can
+enable Actions on their default branch and provide a matching runner.
+
+### Open a pull request with the results
+
+To enable publishing, set the repository Actions variable
+`ATEN_CATALOG_PUBLISH` to `true` after the workflow lands on the default branch.
+On that branch, the workflow uses `automation/pytorch-aten-release` to open or
+update a pull request against the default branch. The publish job verifies the
+audit inputs and the baseline catalog before preparing changes. If the default
+branch advances during the run, publication waits for a run on its new head.
+An unpublished release can reuse its existing complete report on a later
+scheduled run when the catalog baseline still matches.
+
+The PR contains the generated catalog, unique operator index, source metadata,
+and `aten_release_summary.json`. The summary records the audited revisions,
+native schema changes, graph and numeric pass/fail/skip counts, and strict JIT
+value coverage. The PR links to the Actions run for individual results and logs.
+
+The publish job uses the repository's `PAT_TOKEN` if available, following
+SyncBots. With the fallback `GITHUB_TOKEN`, the repository must allow GitHub
+Actions to create pull requests, and a maintainer may need to approve the PR's
+workflow runs. A run in a fork targets that fork's default branch.

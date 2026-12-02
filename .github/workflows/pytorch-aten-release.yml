@@ -1,0 +1,214 @@
+name: PyTorch release ATen coverage
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pytorch-release-aten-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      revision: ${{ steps.release.outputs.revision }}
+      artifact: ${{ steps.release.outputs.artifact }}
+      run_audit: ${{ steps.release.outputs.run_audit }}
+      report_run_id: ${{ steps.release.outputs.report_run_id }}
+      report_artifact_id: ${{ steps.release.outputs.report_artifact_id }}
+      report_buddy_revision: ${{ steps.release.outputs.report_buddy_revision }}
+    steps:
+      - name: Checkout the workflow revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Detect the latest stable PyTorch release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/Python/AtenOpsCoverage/detect_pytorch_release.py
+
+  audit:
+    name: Audit ATen on Linux x64
+    needs: detect
+    if: needs.detect.outputs.run_audit == 'true'
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 360
+    outputs:
+      report_artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      PYTORCH_TAG: ${{ needs.detect.outputs.tag }}
+      PYTORCH_REVISION: ${{ needs.detect.outputs.revision }}
+    steps:
+      - name: Checkout Buddy-MLIR
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Checkout PyTorch schema sources
+        uses: actions/checkout@v6
+        with:
+          repository: pytorch/pytorch
+          ref: ${{ needs.detect.outputs.revision }}
+          path: pytorch-release
+          persist-credentials: false
+          sparse-checkout: |
+            torchgen
+            aten/src/ATen/native
+
+      - name: Checkout LLVM submodule
+        uses: ./.github/actions/checkout_llvm
+        with:
+          llvm-src: "$HOME/actions-runner/workspace/llvm-project"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+        with:
+          python-version: "3.12"
+          activate-environment: "true"
+          no-project: "true"
+          enable-cache: "true"
+          cache-dependency-glob: requirements.txt
+
+      - name: Pin the release's PyTorch wheel
+        run: |
+          set -euo pipefail
+          constraint="$RUNNER_TEMP/pytorch-aten-constraints.txt"
+          printf 'torch==%s\n' "${PYTORCH_TAG#v}" > "$constraint"
+          printf 'UV_CONSTRAINT=%s\n' "$constraint" >> "$GITHUB_ENV"
+
+      - name: Build Buddy-MLIR
+        uses: ./.github/actions/ci-common
+        with:
+          arch: x64
+          llvm-src: "$HOME/actions-runner/workspace/llvm-project"
+          llvm-build-root: "$HOME/actions-runner/workspace/llvm-cache"
+
+      - name: Generate and audit the release catalog
+        id: run-audit
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          report="$(mktemp -d "$RUNNER_TEMP/pytorch-aten.XXXXXX")/report"
+          printf 'path=%s\n' "$report" >> "$GITHUB_OUTPUT"
+          export BUDDY_MLIR_BUILD_DIR="$PWD/build"
+          export LLVM_MLIR_BUILD_DIR="$LLVM_BUILD_DIR"
+          export LLVM_LIBS_DIR="$LLVM_BUILD_DIR/lib"
+          export PYTHONPATH="$PWD/build/python_packages:$LLVM_BUILD_DIR/tools/mlir/python_packages/mlir_core"
+          export LD_LIBRARY_PATH="$LLVM_LIBS_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python tests/Python/AtenOpsCoverage/run_pytorch_release_audit.py \
+            --pytorch-tag "$PYTORCH_TAG" \
+            --pytorch-revision "$PYTORCH_REVISION" \
+            --pytorch-source pytorch-release \
+            --out-dir "$report"
+
+      - name: Upload complete ATen report
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ needs.detect.outputs.artifact }}
+          path: ${{ steps.run-audit.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload incomplete audit diagnostics
+        if: failure() && steps.run-audit.outputs.path != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ needs.detect.outputs.artifact }}-incomplete-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.run-audit.outputs.path }}
+          if-no-files-found: ignore
+
+  publish:
+    name: Open a PR with the release catalog
+    needs: [detect, audit]
+    if: >-
+      !cancelled() &&
+      github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.ATEN_CATALOG_PUBLISH == 'true' &&
+      needs.detect.result == 'success' &&
+      (needs.audit.result == 'success' ||
+        (needs.audit.result == 'skipped' && needs.detect.outputs.report_run_id != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout the workflow revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the complete ATen report
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.detect.outputs.report_artifact_id || needs.audit.outputs.report_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/pytorch-aten-report
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.detect.outputs.report_run_id || github.run_id }}
+
+      - name: Prepare the catalog and release summary
+        env:
+          PYTORCH_TAG: ${{ needs.detect.outputs.tag }}
+          PYTORCH_REVISION: ${{ needs.detect.outputs.revision }}
+          AUDITED_BUDDY_REVISION: ${{ needs.detect.outputs.report_buddy_revision || github.sha }}
+        run: |
+          python3 tests/Python/AtenOpsCoverage/publish_pytorch_release_audit.py \
+            --pytorch-tag "$PYTORCH_TAG" \
+            --pytorch-revision "$PYTORCH_REVISION" \
+            --buddy-revision "$AUDITED_BUDDY_REVISION" \
+            "$RUNNER_TEMP/pytorch-aten-report"
+
+      - name: Verify the publication base
+        id: publication-base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BASE" --jq '.object.sha')
+          if [[ "$current" == "$GITHUB_SHA" ]]; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "The default branch advanced. A later run can retry publication."
+          fi
+
+      - name: Create or update the ATen release PR
+        if: steps.publication-base.outputs.unchanged == 'true'
+        uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6
+        with:
+          token: ${{ secrets.PAT_TOKEN || github.token }}
+          base: ${{ github.event.repository.default_branch }}
+          branch: automation/pytorch-aten-release
+          delete-branch: true
+          title: "[tests] Refresh the ATen catalog for PyTorch ${{ needs.detect.outputs.tag }}"
+          commit-message: "[tests] Refresh the ATen catalog for PyTorch ${{ needs.detect.outputs.tag }}"
+          body: |
+            Refresh the generated ATen catalog and add the release audit summary.
+
+            - PyTorch release: [${{ needs.detect.outputs.tag }}](https://github.com/pytorch/pytorch/releases/tag/${{ needs.detect.outputs.tag }})
+            - Source revision: `${{ needs.detect.outputs.revision }}`
+            - Full graph and numeric results: [ATen audit run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ needs.detect.outputs.report_run_id || github.run_id }})
+
+            The checked-in summary records the schema changes and coverage of this release.
+          add-paths: |
+            tests/Python/AtenOpsCoverage/aten_coverage_catalog.json
+            tests/Python/AtenOpsCoverage/aten_coverage_unique_ops.json
+            tests/Python/AtenOpsCoverage/aten_coverage_catalog_source.json
+            tests/Python/AtenOpsCoverage/aten_release_summary.json

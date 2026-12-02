@@ -103,6 +103,90 @@ class CatalogRefreshTests(unittest.TestCase):
             plan, [(batch, ["existing.Tensor"]), (None, ["_new.default"])]
         )
 
+    def test_worker_loads_packages_from_selected_build_directories(self):
+        probe = """
+import json
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import aten_coverage_worker as worker
+worker.REPO_ROOT = Path(sys.argv[2])
+worker._bootstrap_pythonpath()
+import buddy
+import mlir
+print(json.dumps({"buddy": buddy.BUILD_ORIGIN, "mlir": mlir.BUILD_ORIGIN}))
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            builds = {
+                "BUDDY_MLIR_BUILD_DIR": {
+                    "default": repo / "build",
+                    "selected": root / "selected buddy",
+                },
+                "LLVM_MLIR_BUILD_DIR": {
+                    "default": repo / "llvm/build",
+                    "selected": root / "selected llvm",
+                },
+            }
+            for variable, paths in builds.items():
+                package = (
+                    "buddy" if variable == "BUDDY_MLIR_BUILD_DIR" else "mlir"
+                )
+                suffix = (
+                    Path("python_packages")
+                    if package == "buddy"
+                    else Path("tools/mlir/python_packages/mlir_core")
+                )
+                for origin, build in paths.items():
+                    directory = build / suffix / package
+                    directory.mkdir(parents=True)
+                    (directory / "__init__.py").write_text(
+                        f"BUILD_ORIGIN = {origin!r}\n", encoding="utf-8"
+                    )
+
+            variables = tuple(builds)
+            for selected in ((), variables[:1], variables[1:], variables):
+                with self.subTest(selected=selected):
+                    env = dict(os.environ)
+                    for variable in variables:
+                        env.pop(variable, None)
+                    env.update(
+                        {
+                            variable: str(builds[variable]["selected"])
+                            for variable in selected
+                        }
+                    )
+                    completed = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-c",
+                            probe,
+                            str(SUITE),
+                            str(repo),
+                        ],
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                        check=True,
+                    )
+                    self.assertEqual(
+                        json.loads(completed.stdout),
+                        {
+                            "buddy": (
+                                "selected"
+                                if variables[0] in selected
+                                else "default"
+                            ),
+                            "mlir": (
+                                "selected"
+                                if variables[1] in selected
+                                else "default"
+                            ),
+                        },
+                    )
+
     def test_numeric_worker_uses_a_fresh_compiler_for_every_overload(self):
         @dataclass
         class Result:
