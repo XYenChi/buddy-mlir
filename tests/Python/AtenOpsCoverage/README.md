@@ -56,3 +56,21 @@ audit regardless of existing reports.
 GitHub runs schedules from the default branch. The audit job needs a Linux x64
 self-hosted runner with the same environment as Buddy's build CI. Forks can
 enable Actions on their default branch and provide a matching runner.
+
+### Open a pull request with the results
+
+To enable publishing, set the repository Actions variable
+`ATEN_CATALOG_PUBLISH` to `true` after the workflow lands on the default branch.
+On that branch, the workflow uses `automation/pytorch-aten-release` to open or
+update a pull request against the default branch. If publishing fails, a later
+scheduled run can retry from the existing complete artifact.
+
+The PR contains the generated catalog, unique operator index, source metadata,
+and `aten_release_summary.json`. The summary records the audited revisions,
+native schema changes, graph and numeric pass/fail/skip counts, and strict JIT
+value coverage. The PR links to the Actions run for individual results and logs.
+
+The publish job uses the repository's `PAT_TOKEN` if available, following
+SyncBots. With the fallback `GITHUB_TOKEN`, the repository must allow GitHub
+Actions to create pull requests, and a maintainer may need to approve the PR's
+workflow runs. A run in a fork targets that fork's default branch.

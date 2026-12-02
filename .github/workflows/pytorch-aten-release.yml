@@ -22,6 +22,7 @@ jobs:
       revision: ${{ steps.release.outputs.revision }}
       artifact: ${{ steps.release.outputs.artifact }}
       run_audit: ${{ steps.release.outputs.run_audit }}
+      report_run_id: ${{ steps.release.outputs.report_run_id }}
     steps:
       - name: Detect the latest stable PyTorch release
         id: release
@@ -45,23 +46,37 @@ jobs:
           ' <<< "$refs")
           [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
           artifact="pytorch-aten-$tag-$revision"
-          run_audit=true
+          report_run_id=
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            branches=$(gh api --method GET --paginate \
+            reports=$(gh api --method GET --paginate \
               "repos/$GITHUB_REPOSITORY/actions/artifacts" \
               -f name="$artifact" -F per_page=100 \
               --jq '.artifacts[]
                 | select(.expired == false and
                     .workflow_run.head_repository_id == .workflow_run.repository_id)
-                | .workflow_run.head_branch')
-            if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$branches"; then
-              echo "A complete ATen report already exists for $tag ($revision)."
-              run_audit=false
-            fi
+                | [.workflow_run.id, .workflow_run.head_branch] | @tsv')
+            while IFS=$'\t' read -r run_id branch; do
+              [[ "$branch" == "$GITHUB_REF_NAME" ]] || continue
+              [[ "$run_id" =~ ^[0-9]+$ ]]
+              run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id")
+              if jq -e --arg workflow "$GITHUB_WORKFLOW_REF" --arg repo "$GITHUB_REPOSITORY" '
+                select(.status == "completed" and
+                  (.event == "schedule" or .event == "workflow_dispatch"))
+                | ($repo + "/" + (.path | split("@")[0]) + "@refs/heads/" + .head_branch) == $workflow
+              ' <<< "$run" > /dev/null; then
+                report_run_id=$run_id
+                echo "A complete ATen report already exists for $tag ($revision)."
+                break
+              fi
+            done <<< "$reports"
+          fi
+          run_audit=true
+          if [[ -n "$report_run_id" ]]; then
+            run_audit=false
           fi
 
-          printf 'tag=%s\nrevision=%s\nartifact=%s\nrun_audit=%s\n' \
-            "$tag" "$revision" "$artifact" "$run_audit" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\nrevision=%s\nartifact=%s\nrun_audit=%s\nreport_run_id=%s\n' \
+            "$tag" "$revision" "$artifact" "$run_audit" "$report_run_id" >> "$GITHUB_OUTPUT"
 
   audit:
     name: Audit ATen on Linux x64
@@ -147,3 +162,68 @@ jobs:
           name: ${{ needs.detect.outputs.artifact }}-incomplete-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pytorch-aten-report
           if-no-files-found: ignore
+
+  publish:
+    name: Open a PR with the release catalog
+    needs: [detect, audit]
+    if: >-
+      !cancelled() &&
+      github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch &&
+      vars.ATEN_CATALOG_PUBLISH == 'true' &&
+      needs.detect.result == 'success' &&
+      (needs.audit.result == 'success' ||
+        (needs.audit.result == 'skipped' && needs.detect.outputs.report_run_id != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download the complete ATen report
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.detect.outputs.artifact }}
+          path: ${{ runner.temp }}/pytorch-aten-report
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.detect.outputs.report_run_id || github.run_id }}
+
+      - name: Prepare the catalog and release summary
+        env:
+          PYTORCH_TAG: ${{ needs.detect.outputs.tag }}
+          PYTORCH_REVISION: ${{ needs.detect.outputs.revision }}
+        run: |
+          python3 tests/Python/AtenOpsCoverage/publish_pytorch_release_audit.py \
+            --pytorch-tag "$PYTORCH_TAG" \
+            --pytorch-revision "$PYTORCH_REVISION" \
+            "$RUNNER_TEMP/pytorch-aten-report"
+
+      - name: Create or update the ATen release PR
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.PAT_TOKEN || github.token }}
+          base: ${{ github.event.repository.default_branch }}
+          branch: automation/pytorch-aten-release
+          delete-branch: true
+          title: "[tests] Refresh the ATen catalog for PyTorch ${{ needs.detect.outputs.tag }}"
+          commit-message: "[tests] Refresh the ATen catalog for PyTorch ${{ needs.detect.outputs.tag }}"
+          body: |
+            Refresh the generated ATen catalog and add the release audit summary.
+
+            - PyTorch release: [${{ needs.detect.outputs.tag }}](https://github.com/pytorch/pytorch/releases/tag/${{ needs.detect.outputs.tag }})
+            - Source revision: `${{ needs.detect.outputs.revision }}`
+            - Full graph and numeric results: [ATen audit run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ needs.detect.outputs.report_run_id || github.run_id }})
+
+            The checked-in summary records the schema changes and coverage of this release.
+          add-paths: |
+            tests/Python/AtenOpsCoverage/aten_coverage_catalog.json
+            tests/Python/AtenOpsCoverage/aten_coverage_unique_ops.json
+            tests/Python/AtenOpsCoverage/aten_coverage_catalog_source.json
+            tests/Python/AtenOpsCoverage/aten_release_summary.json
