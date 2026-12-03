@@ -47,6 +47,7 @@ from .graph.transform import (
     maxpool2d_simplify,
     trace_insertion,
 )
+from .foreach_reductions import linalg_powsum
 from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
 from .ops.math import ops_registry as math_ops_registry
@@ -140,6 +141,9 @@ class DynamoCompiler:
         foreach_clone = getattr(torch.ops.aten, "_foreach_clone", None)
         if foreach_clone is not None:
             self._aot_autograd_decomposition.setdefault(foreach_clone.default, _foreach_clone)
+        powsum = getattr(torch.ops.aten, "linalg__powsum", None)
+        if powsum is not None:
+            self._aot_autograd_decomposition.setdefault(powsum.default, linalg_powsum)
         foreach_mm = getattr(torch.ops.aten, "_foreach_mm", None)
         if foreach_mm is not None:
             self._aot_autograd_decomposition.setdefault(foreach_mm.default, _foreach_mm)
