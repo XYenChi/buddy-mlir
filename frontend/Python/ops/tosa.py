@@ -14649,6 +14649,7 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
 
 from ._philox import philox_key_fold
 from ._philox import philox_key_fold_tensor
+from ._philox import philox_uniform
 from ._philox import philox_key_split
 from ._lanczos2d import upsample_lanczos2d, upsample_lanczos2d_backward
 
@@ -14810,6 +14811,7 @@ ops_registry = {
     "UpsampleLanczos2dBackwardOp": upsample_lanczos2d_backward,
     "PhiloxKeyFoldOp": philox_key_fold,
     "PhiloxKeyFoldTensorOp": philox_key_fold_tensor,
+    "PhiloxUniformOp": philox_uniform,
     "PhiloxKeySplitOp": philox_key_split,
     "UpsampleLanczos2dOp": upsample_lanczos2d,
     "UpsampleBilinear2dVecOp": upsample_bilinear2d_vec_op,

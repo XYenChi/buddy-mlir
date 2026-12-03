@@ -1,8 +1,11 @@
 """Stateless Philox-4x32-10 key derivation for the CPU ATen schemas."""
+import math
+
+from buddy_mlir.dialects import math as math_dialect
 import buddy_mlir.ir as ir
 from buddy_mlir.dialects import arith, tensor
 
-from ._lanczos2d import _index, _loops
+from ._lanczos2d import _argument, _index, _loops
 
 
 def _constant(kind, value):
@@ -121,3 +124,139 @@ def philox_key_fold_tensor(node, symbol_table):
     value = tensor.ExtractOp(data, [_index(0)] * ty.rank).result
     return _derive_keys(key, tuple(node.tensor_meta["shape"]),
                         _integer_sign_cast(value, ir.IntegerType.get_signless(64)))
+
+
+def _lane_value(words, lane, width, i64):
+    if width == 64:
+
+        def join(high, low):
+            shifted = arith.ShLIOp(
+                arith.ExtUIOp(i64, high).result, _constant(i64, 32)
+            ).result
+            return arith.OrIOp(shifted, arith.ExtUIOp(i64, low).result).result
+
+        words = (join(words[0], words[1]), join(words[2], words[3]))
+    value = words[0]
+    for number, word in enumerate(words[1:], 1):
+        selected = arith.CmpIOp(
+            arith.CmpIPredicate.eq, lane, _constant(i64, number)
+        ).result
+        value = arith.SelectOp(selected, word, value).result
+    return value
+
+
+def _generate_samples(shape, dtype, key, lanes, sample):
+    key_type = ir.RankedTensorType(key.type)
+    key_shape = tuple(key_type.shape)
+    if any(n < 0 for n in (*shape, *key_shape)):
+        raise NotImplementedError("CPU Philox needs static shapes")
+    if (
+        str(key_type.element_type) != "ui64"
+        or not key_shape
+        or key_shape[-1] != 2
+    ):
+        raise ValueError("Philox key must be uint64 with trailing extent two")
+    batched = len(key_shape) != 1
+    if batched and (
+        len(key_shape) != len(shape) + 1
+        or any(k != 1 and k != n for k, n in zip(key_shape, shape))
+    ):
+        raise ValueError("Philox key batch must broadcast to the output")
+    output = tensor.EmptyOp(shape, dtype).result
+    if 0 in shape:
+        return output
+
+    suffix = 0 if not batched else len(shape)
+    if batched:
+        while suffix > 0 and key_shape[suffix - 1] == 1:
+            suffix -= 1
+    i64 = ir.IntegerType.get_signless(64)
+    i32 = ir.IntegerType.get_signless(32)
+
+    def generate(positions, states):
+        key_coords = (
+            [
+                _index(0) if extent == 1 else pos
+                for extent, pos in zip(key_shape, positions)
+            ]
+            if batched
+            else []
+        )
+        seed, offset = (
+            _integer_sign_cast(
+                tensor.ExtractOp(key, [*key_coords, _index(selector)]).result,
+                i64,
+            )
+            for selector in (0, 1)
+        )
+        within = _constant(i64, 0)
+        for position, stride in zip(
+            positions[suffix:],
+            (
+                math.prod(shape[axis + 1 :])
+                for axis in range(suffix, len(shape))
+            ),
+            strict=True,
+        ):
+            part = arith.IndexCastOp(i64, position).result
+            if stride != 1:
+                part = arith.MulIOp(part, _constant(i64, stride)).result
+            within = arith.AddIOp(within, part).result
+        count = _constant(i64, lanes)
+        chunk = arith.DivUIOp(within, count).result
+        lane = arith.RemUIOp(within, count).result
+        words = _rounds(seed, arith.AddIOp(offset, chunk).result, i32, i64)
+        value = sample(words, lane, positions, i64)
+        return [tensor.InsertOp(value, states[0], list(positions)).result]
+
+    bounds = [(_index(0), _index(extent), _index(1)) for extent in shape]
+    return _loops(bounds, [output], generate)[0]
+
+
+def _float(dtype, value):
+    return arith.ConstantOp(dtype, ir.FloatAttr.get(dtype, float(value))).result
+
+
+def _scaled(word, kind, shift):
+    return arith.MulFOp(
+        arith.UIToFPOp(kind, word).result, _float(kind, math.ldexp(1.0, shift))
+    ).result
+
+
+def _uniform_sample(node, dtype):
+    digits = {"f16": 11, "bf16": 8, "f32": 24, "f64": 53}[str(dtype)]
+    lanes = 2 if str(dtype) == "f64" else 4
+    compute = ir.F64Type.get() if lanes == 2 else ir.F32Type.get()
+    low = _float(dtype, _argument(node, 2, "low", 0.0))
+    high = _float(dtype, _argument(node, 3, "high", 1.0))
+
+    def sample(words, lane, positions, i64):
+        word = _lane_value(words, lane, 64 if lanes == 2 else 32, i64)
+        mantissa = arith.AndIOp(
+            word, _constant(word.type, (1 << digits) - 1)
+        ).result
+        unit = _scaled(mantissa, compute, -digits)
+        left = low
+        right = high
+        if compute != dtype:
+            left = arith.ExtFOp(compute, left).result
+            right = arith.ExtFOp(compute, right).result
+        width = arith.SubFOp(right, left).result
+        if compute != dtype:
+            width = arith.ExtFOp(
+                compute, arith.TruncFOp(dtype, width).result
+            ).result
+        value = math_dialect.FmaOp(unit, width, left).result
+        return (
+            arith.TruncFOp(dtype, value).result if compute != dtype else value
+        )
+
+    return lanes, sample
+
+
+def philox_uniform(node, symbol_table):
+    source = symbol_table[(str(node.args[0]), 0)]
+    key = symbol_table[(str(node.args[1]), 0)]
+    output = ir.RankedTensorType(source.type)
+    lanes, sample = _uniform_sample(node, output.element_type)
+    return _generate_samples(tuple(output.shape), output.element_type, key, lanes, sample)
