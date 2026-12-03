@@ -264,6 +264,15 @@ from ..graph import (
     ZerosLikeOp,
     ZerosOp,
 )
+from ._philox import philox_key_fold
+from ._philox import philox_key_fold_tensor
+from ._philox import philox_uniform
+from ._philox import philox_normal
+from ._philox import philox_randint
+from ._lapack import matrix_sqrth, polar
+from ._inter_area import upsample_inter_area2d
+from ._philox import philox_key_split
+from ._lanczos2d import upsample_lanczos2d, upsample_lanczos2d_backward
 from .utils import *
 
 
@@ -14647,15 +14656,6 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
 
 # Import func ops registry for CallOp support
 
-from ._philox import philox_key_fold
-from ._philox import philox_key_fold_tensor
-from ._philox import philox_uniform
-from ._philox import philox_normal
-from ._philox import philox_randint
-from ._lapack import matrix_sqrth, polar
-from ._inter_area import upsample_inter_area2d
-from ._philox import philox_key_split
-from ._lanczos2d import upsample_lanczos2d, upsample_lanczos2d_backward
 
 
 ops_registry = {

@@ -19,12 +19,47 @@
 # ===---------------------------------------------------------------------------
 
 import buddy_mlir.ir as ir
-from buddy_mlir.dialects import arith, linalg, tensor
+from buddy_mlir.dialects import arith, linalg, scf, tensor
 
 from ..graph import TensorDType
 
 LARGE_SPLAT_TENSOR_ELEMENT_THRESHOLD = 10_000
 LARGE_ZERO_TENSOR_ELEMENT_THRESHOLD = LARGE_SPLAT_TENSOR_ELEMENT_THRESHOLD
+
+
+def _argument(node, index, name, default=None):
+    if len(node.args) > index:
+        return node.args[index]
+    return getattr(node, "kwargs", {}).get(name, default)
+
+
+def _index(value):
+    kind = ir.IndexType.get()
+    return arith.ConstantOp(kind, ir.IntegerAttr.get(kind, value)).result
+
+
+def _loops(bounds, states, body, indices=()):
+    if not bounds:
+        return body(indices, states)
+    lower, upper, step = bounds[0]
+    loop = scf.ForOp(lower, upper, step, iter_args=states)
+    with ir.InsertionPoint(loop.body):
+        result = _loops(
+            bounds[1:],
+            list(loop.inner_iter_args),
+            body,
+            (*indices, loop.induction_variable),
+        )
+        scf.YieldOp(result)
+    return list(loop.results)
+
+
+def _integer_sign_cast(value, target_type):
+    return ir.Operation.create(
+        "builtin.unrealized_conversion_cast",
+        operands=[value],
+        results=[target_type],
+    ).results[0]
 
 
 def _static_element_count(shape: list[int]) -> int | None:

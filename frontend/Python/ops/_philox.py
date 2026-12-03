@@ -5,7 +5,7 @@ from buddy_mlir.dialects import math as math_dialect
 import buddy_mlir.ir as ir
 from buddy_mlir.dialects import arith, tensor
 
-from ._lanczos2d import _argument, _index, _loops
+from .utils import _argument, _index, _integer_sign_cast, _loops
 
 
 def _constant(kind, value):
@@ -55,14 +55,6 @@ def _key_bits(words, i64):
         return arith.OrIOp(arith.ExtUIOp(i64, low).result, shifted).result
 
     return join(words[0], words[1]), join(words[2], words[3])
-
-
-def _integer_sign_cast(value, target_type):
-    return ir.Operation.create(
-        "builtin.unrealized_conversion_cast",
-        operands=[value],
-        results=[target_type],
-    ).results[0]
 
 
 def philox_key_split(node, symbol_table):

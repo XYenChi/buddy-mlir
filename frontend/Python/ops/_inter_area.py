@@ -6,7 +6,8 @@ import numpy as np
 
 import buddy_mlir.ir as ir
 from buddy_mlir.dialects import tensor
-from ._lanczos2d import _argument, _index, _loops, _resize_axis, _zero_tensor
+from ._lanczos2d import _resize_axis, _zero_tensor
+from .utils import _argument, _index, _loops
 
 
 def _area_row(index, input_size, ratio):

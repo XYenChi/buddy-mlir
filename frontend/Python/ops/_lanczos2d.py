@@ -6,15 +6,7 @@ import numpy as np
 from buddy_mlir.dialects import arith, scf, tensor
 
 
-def _argument(node, index, name, default=None):
-    if len(node.args) > index:
-        return node.args[index]
-    return getattr(node, "kwargs", {}).get(name, default)
-
-
-def _index(value):
-    kind = ir.IndexType.get()
-    return arith.ConstantOp(kind, ir.IntegerAttr.get(kind, value)).result
+from .utils import _argument, _index, _integer_sign_cast, _loops
 
 
 def _zero_tensor(shape, element_type):
@@ -25,22 +17,6 @@ def _zero_tensor(shape, element_type):
         result_type, ir.FloatAttr.get(element_type, 0.0)
     )
     return arith.ConstantOp(result_type, value).result
-
-
-def _loops(bounds, states, body, indices=()):
-    if not bounds:
-        return body(indices, states)
-    lower, upper, step = bounds[0]
-    loop = scf.ForOp(lower, upper, step, iter_args=states)
-    with ir.InsertionPoint(loop.body):
-        result = _loops(
-            bounds[1:],
-            list(loop.inner_iter_args),
-            body,
-            (*indices, loop.induction_variable),
-        )
-        scf.YieldOp(result)
-    return list(loop.results)
 
 
 def _filter(value, cast):
@@ -155,8 +131,6 @@ def _resize_axis(
         if fixed
         else _zero_tensor(shape, dtype)
     )
-    if fixed:
-        from ._philox import _integer_sign_cast
 
     def pixel(indices, states):
         output = indices[dimension]
