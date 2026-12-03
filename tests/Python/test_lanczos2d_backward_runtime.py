@@ -1,4 +1,5 @@
 # RUN: %PYTHON %s | FileCheck %s
+# RUN: %PYTHON %s grad_input | FileCheck %s
 # CHECK: LANCZOS_PASS cases=6
 import sys
 
