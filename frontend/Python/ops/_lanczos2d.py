@@ -64,12 +64,14 @@ def axis_weights(
     align_corners,
     scale,
     dtype,
+    *,
+    backward=False,
 ):
     """Return compact weights, preserving the CPU kernel's scalar precision."""
     cast = np.float32 if dtype == "f32" else np.float64
     if min(input_size, output_size) <= 0:
         raise ValueError("antialias spatial sizes must be positive")
-    if input_size == output_size:
+    if input_size == output_size and not backward:
         return (
             np.arange(input_size, dtype=np.int64),
             np.ones(input_size, dtype=np.int64),
@@ -92,7 +94,7 @@ def axis_weights(
     radius = 3
     support = cast(float(ratio) * radius if ratio >= 1 else radius)
     maximum = (
-        math.ceil(float(support)) * 2 + 1
+        math.ceil(float(np.float32(support) if backward else support)) * 2 + 1
     )
     starts = []
     sizes = []
@@ -103,7 +105,7 @@ def axis_weights(
         start = max(int(float(cast(center - support)) + 0.5), 0)
         end = min(int(float(cast(center + support)) + 0.5), input_size)
         count = max(0, min(end - start, maximum))
-        if count == 0:
+        if count == 0 and not backward:
             raise NotImplementedError(
                 "antialias scale produces an empty input footprint"
             )
@@ -229,3 +231,94 @@ def upsample_lanczos2d(node, symbol_table):
             [(zero, _index(size), one) for size in shape], [initial], copy
         )[0]
     return result
+
+
+def upsample_lanczos2d_backward(node, symbol_table):
+    gradient = symbol_table.get((str(node.args[0]), 0))
+    kind = ir.RankedTensorType(gradient.type)
+    grad_shape = list(kind.shape)
+    dtype = kind.element_type
+    shape = list(_argument(node, 2, "input_size"))
+    output_size = list(_argument(node, 1, "output_size"))
+    if str(dtype) not in ("f32", "f64"):
+        raise NotImplementedError("AA backward requires float32/float64")
+    if (
+        len(shape) != 4
+        or len(grad_shape) != 4
+        or any(size < 0 for size in [*shape, *grad_shape])
+        or min(shape[1:]) <= 0
+    ):
+        raise NotImplementedError(
+            "AA backward requires static nonempty NCHW spatial dimensions"
+        )
+    if (
+        len(output_size) != 2
+        or min(output_size) <= 0
+        or grad_shape != [*shape[:2], *output_size]
+    ):
+        raise ValueError("grad_output does not match input_size/output_size")
+    if list(node.tensor_meta["shape"]) != shape:
+        raise ValueError(
+            "AA backward output metadata disagrees with input_size"
+        )
+    align = bool(_argument(node, 3, "align_corners", False))
+    scales = [_argument(node, 4, "scales_h"), _argument(node, 5, "scales_w")]
+    zero, one = _index(0), _index(1)
+    i64 = ir.IntegerType.get_signless(64)
+    index_type = ir.IndexType.get()
+    tables = []
+    for dimension in range(2):
+        start, size, weights = axis_weights(
+            shape[dimension + 2],
+            output_size[dimension],
+            align,
+            scales[dimension],
+            str(dtype),
+            backward=True,
+        )
+        tables.append(
+            (
+                _constant(start, i64),
+                _constant(size, i64),
+                _constant(weights, dtype),
+            )
+        )
+    initial = _zero_tensor(shape, dtype)
+
+    def distribute(indices, states):
+        n, channel, oh, ow = indices
+        value = tensor.ExtractOp(gradient, [n, channel, oh, ow]).result
+        ranges = []
+        for output, (starts, sizes, _) in zip((oh, ow), tables):
+            start = arith.IndexCastOp(
+                index_type, tensor.ExtractOp(starts, [output]).result
+            ).result
+            size = arith.IndexCastOp(
+                index_type, tensor.ExtractOp(sizes, [output]).result
+            ).result
+            ranges.append((start, size))
+
+        def accumulate(taps, tensors):
+            y, x = taps
+            ih = arith.AddIOp(ranges[0][0], y).result
+            iw = arith.AddIOp(ranges[1][0], x).result
+            wy = tensor.ExtractOp(tables[0][2], [oh, y]).result
+            wx = tensor.ExtractOp(tables[1][2], [ow, x]).result
+            # Match the native kernel: (wx * wy) * gradient, then add.
+            coefficient = arith.MulFOp(wx, wy).result
+            delta = arith.MulFOp(coefficient, value).result
+            position = [n, channel, ih, iw]
+            previous = tensor.ExtractOp(tensors[0], position).result
+            total = arith.AddFOp(previous, delta).result
+            return [tensor.InsertOp(total, tensors[0], position).result]
+
+        return _loops(
+            [(zero, ranges[0][1], one), (zero, ranges[1][1], one)],
+            states,
+            accumulate,
+        )
+
+    extents = [*shape[:2], *output_size]
+    return _loops(
+        [(zero, _index(size), one) for size in extents], [initial], distribute
+    )[0]

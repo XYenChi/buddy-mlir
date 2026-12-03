@@ -1445,6 +1445,14 @@ class UpsampleLanczos2dOp(Op):
         self._op_type = OpType.ReshapeType
 
 
+class UpsampleLanczos2dBackwardOp(Op):
+    """Input gradient for antialiased Lanczos-3 interpolation."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
 class UpsampleBilinear2dVecOp(Op):
     """
     Upsample bilinear 2D with vec interface.
