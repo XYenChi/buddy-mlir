@@ -1437,6 +1437,14 @@ class Col2imOp(Op):
         self._op_type = OpType.ReshapeType
 
 
+class UpsampleLanczos2dOp(Op):
+    """Antialiased Lanczos-3 interpolation on NCHW tensors."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReshapeType
+
+
 class UpsampleBilinear2dVecOp(Op):
     """
     Upsample bilinear 2D with vec interface.

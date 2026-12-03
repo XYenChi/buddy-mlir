@@ -14647,6 +14647,9 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
 
 # Import func ops registry for CallOp support
 
+from ._lanczos2d import upsample_lanczos2d
+
+
 ops_registry = {
     "AddOp": add_op,
     "AddCMulOp": addcmul_op,
@@ -14801,6 +14804,7 @@ ops_registry = {
     "NativeBatchNormLegitNoTrainingOp": native_batch_norm_legit_no_training_op,
     "NativeDropoutOp": native_dropout_op,
     # Upsampling operations
+    "UpsampleLanczos2dOp": upsample_lanczos2d,
     "UpsampleBilinear2dVecOp": upsample_bilinear2d_vec_op,
     "UpsampleNearest2dVecOp": upsample_nearest2d_vec_op,
     "UpsampleTrilinear3dOp": upsample_trilinear3d_op,
