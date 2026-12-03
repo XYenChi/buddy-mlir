@@ -26,4 +26,34 @@ for dtype in (torch.int32, torch.int64):
     assert any(type(node).__name__ == "PhiloxRandintOp"
                for graph in compiler.imported_graphs for node in graph.body)
     torch._dynamo.reset()
+# ATen reduces in the sample width before narrowing to the output dtype.
+def narrow(dst, key):
+    return torch.ops.aten._philox_randint_.default(dst, key, 256, 271)
+
+
+backend = TorchCompileBackend(DynamoCompiler(aot_autograd_decomposition=decompositions))
+dst = torch.zeros(12, dtype=torch.uint8)
+key = torch.tensor([3, 7], dtype=torch.uint64)
+native = torch.compile(narrow, backend=backend, fullgraph=True, dynamic=False)
+torch.testing.assert_close(native(dst.clone(), key), narrow(dst.clone(), key))
+
+
+def empty_interval(dst, key):
+    return torch.ops.aten._philox_randint_.default(dst, key, -(2**31), 2**31)
+
+
+dst = torch.zeros(4, dtype=torch.int32)
+try:
+    empty_interval(dst, key)
+except RuntimeError as exc:
+    assert "non-empty" in str(exc)
+else:
+    raise AssertionError("eager accepted an empty interval")
+
+try:
+    torch.compile(empty_interval, backend=backend, fullgraph=True, dynamic=False)(dst, key)
+except torch._dynamo.exc.BackendCompilerFailed as exc:
+    assert "nonempty sample interval" in str(exc)
+else:
+    raise AssertionError("lowering accepted a zero divisor")
 print("PASS_randint")

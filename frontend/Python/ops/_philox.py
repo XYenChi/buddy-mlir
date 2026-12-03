@@ -297,7 +297,7 @@ def _normal_sample(node, dtype):
     lanes = 2 if str(dtype) == "f64" else 4
     compute = ir.F64Type.get() if lanes == 2 else ir.F32Type.get()
     mean = _float(compute, _argument(node, 2, "mean", 0.0))
-    stddev = _float(compute, _argument(node, 3, "stddev", 1.0))
+    stddev = _float(compute, _argument(node, 3, "std", 1.0))
     scale = _float(compute, math.ldexp(1.0, -32))
     float_center = _float(compute, math.ldexp(1.0, -33))
     double_center = _float(compute, math.ldexp(1.0, -65))
@@ -365,12 +365,12 @@ def _integer_sample(node, dtype):
     high = _argument(node, 3, "high")
     lo = lower_limit if low is None else int(low)
     hi = upper_limit if high is None else int(high)
-    if not lower_limit <= lo < hi <= upper_limit:
-        raise ValueError(
-            "Philox randint bounds are outside the destination range"
-        )
     full = lo == lower_limit and high is None
-    count = hi - lo
+    # The CPU kernel subtracts in the unsigned sample type. Only the
+    # unbounded-high fast path uses the raw word when the range wraps to zero.
+    count = (hi - lo) % (1 << sample_width)
+    if not full and count == 0:
+        raise ValueError("Philox randint requires a nonempty sample interval")
     if sample_width == 32 and count >= 2**28 and 2**32 % count:
         raise ValueError(
             "Philox randint interval is too large for its sample size"

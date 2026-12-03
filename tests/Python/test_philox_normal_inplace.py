@@ -8,7 +8,7 @@ from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
 
 
 def call(dst, key):
-    return torch.ops.aten._philox_normal_.default(dst, key, 1.25, 0.75)
+    return torch.ops.aten._philox_normal_.default(dst, key, mean=1.25, std=0.75)
 
 
 for dtype in (torch.float32, torch.float64):
