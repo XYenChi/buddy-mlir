@@ -37,7 +37,11 @@ static void matrixSqrth(const T *input, T *output, int64_t batch, int64_t dim,
   eigh(&job, &triangle, &n, vectors.data(), &stride, values.data(),
        &wquery, &query, &iquery, &query, &info);
   if (info != 0) { reportLapackInfo(info); return; }
-  int lwork = static_cast<int>(std::real(wquery)), liwork = iquery;
+  int lwork = workspaceSize(std::real(wquery)), liwork = iquery;
+  if (!lwork || liwork <= 0) {
+    reportLapackInfo(workspaceOverflow);
+    return;
+  }
   std::vector<T> work(lwork);
   std::vector<int> iwork(liwork);
   for (int64_t b = 0; b < batch; ++b, input += size, output += size) {
@@ -64,10 +68,10 @@ static void matrixSqrth(const T *input, T *output, int64_t batch, int64_t dim,
 }
 
 extern "C" void _mlir_ciface_buddy_sqrth_f32(const float *a, float *out, int64_t b, int64_t n) {
-  matrixSqrth(a, out, b, n, ssyevd_);
+  runLapack([&] { matrixSqrth(a, out, b, n, ssyevd_); });
 }
 extern "C" void _mlir_ciface_buddy_sqrth_f64(const double *a, double *out, int64_t b, int64_t n) {
-  matrixSqrth(a, out, b, n, dsyevd_);
+  runLapack([&] { matrixSqrth(a, out, b, n, dsyevd_); });
 }
 
 using C64 = std::complex<float>;
@@ -88,14 +92,19 @@ static void complexSqrth(const C *a, C *output, int64_t b, int64_t n, Eigh eigh)
     int lrw = *lw == -1 ? -1 : static_cast<int>(rwork.size());
     eigh(job, lower, size, matrix, lda, values, work, lw, rwork.data(), &lrw,
          iwork, liw, info);
-    if (*lw == -1 && *info == 0)
-      rwork.resize(static_cast<size_t>(rwork[0]));
+    if (*lw == -1 && *info == 0) {
+      const int length = workspaceSize(rwork[0]);
+      if (length == 0)
+        *info = workspaceOverflow;
+      else
+        rwork.resize(length);
+    }
   };
   matrixSqrth(a, output, b, n, solve);
 }
 extern "C" void _mlir_ciface_buddy_sqrth_c64(const C64 *a, C64 *o, int64_t b, int64_t n) {
-  complexSqrth(a, o, b, n, cheevd_);
+  runLapack([&] { complexSqrth(a, o, b, n, cheevd_); });
 }
 extern "C" void _mlir_ciface_buddy_sqrth_c128(const C128 *a, C128 *o, int64_t b, int64_t n) {
-  complexSqrth(a, o, b, n, zheevd_);
+  runLapack([&] { complexSqrth(a, o, b, n, zheevd_); });
 }

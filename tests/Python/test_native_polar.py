@@ -21,6 +21,12 @@ for dtype in (torch.float32, torch.float64, torch.complex64, torch.complex128):
     torch.testing.assert_close((u, h), call(x))
     assert compiler.imported_graphs
     torch._dynamo.reset()
+# The LP64 workspace for a tall, one-column SVD is linear in the row count.
+x = torch.ones(32768, 1, dtype=torch.float64)
+compiler = DynamoCompiler(aot_autograd_decomposition=decompositions)
+native = torch.compile(call, backend=TorchCompileBackend(compiler), fullgraph=True, dynamic=False)
+torch.testing.assert_close(native(x), call(x))
+
 # ATen polar builds complex numbers from magnitudes and angles.
 compiler = DynamoCompiler(aot_autograd_decomposition=decompositions)
 assert compiler._ops_map["polar.default"] is not compiler._ops_map["linalg_polar.default"]

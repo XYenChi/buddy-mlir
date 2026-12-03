@@ -34,7 +34,11 @@ static void polar(const T *input, T *unitary, T *positive, int64_t batch,
   svd(&job, &m, &n, a.data(), &m, sigma.data(), u.data(), &m, vt.data(),
       &k, &wquery, &query, iw.data(), &info);
   if (info != 0) { reportLapackInfo(info); return; }
-  int lwork = static_cast<int>(std::real(wquery));
+  int lwork = workspaceSize(std::real(wquery));
+  if (!lwork) {
+    reportLapackInfo(workspaceOverflow);
+    return;
+  }
   std::vector<T> work(lwork);
   for (int64_t b = 0; b < batch; ++b, input += rows * cols,
        unitary += rows * cols, positive += cols * cols) {
@@ -67,11 +71,11 @@ static void polar(const T *input, T *unitary, T *positive, int64_t batch,
 
 extern "C" void _mlir_ciface_buddy_polar_f32(const float *a, float *u, float *h,
                                             int64_t b, int64_t m, int64_t n) {
-  polar(a, u, h, b, m, n, sgesdd_);
+  runLapack([&] { polar(a, u, h, b, m, n, sgesdd_); });
 }
 extern "C" void _mlir_ciface_buddy_polar_f64(const double *a, double *u, double *h,
                                             int64_t b, int64_t m, int64_t n) {
-  polar(a, u, h, b, m, n, dgesdd_);
+  runLapack([&] { polar(a, u, h, b, m, n, dgesdd_); });
 }
 
 using C64 = std::complex<float>;
@@ -86,6 +90,8 @@ template <typename C, typename SVD>
 static void complexPolar(const C *a, C *u, C *h, int64_t batch, int64_t m,
                          int64_t n, SVD svd) {
   using R = decltype(std::real(C{}));
+  if (!batch || !n)
+    return;
   const int64_t k = std::min(m, n);
   std::vector<R> rw(k * std::max(5 * k + 7, 2 * std::max(m, n) + 2 * k + 1));
   auto solve = [&](auto job, auto rows, auto cols, auto matrix, auto lda,
@@ -98,9 +104,9 @@ static void complexPolar(const C *a, C *u, C *h, int64_t batch, int64_t m,
 }
 extern "C" void _mlir_ciface_buddy_polar_c64(const C64 *a, C64 *u, C64 *h,
                                             int64_t b, int64_t m, int64_t n) {
-  complexPolar(a, u, h, b, m, n, cgesdd_);
+  runLapack([&] { complexPolar(a, u, h, b, m, n, cgesdd_); });
 }
 extern "C" void _mlir_ciface_buddy_polar_c128(const C128 *a, C128 *u, C128 *h,
                                              int64_t b, int64_t m, int64_t n) {
-  complexPolar(a, u, h, b, m, n, zgesdd_);
+  runLapack([&] { complexPolar(a, u, h, b, m, n, zgesdd_); });
 }

@@ -14,7 +14,7 @@ def matrix_sqrth(node, symbol_table):
         raise NotImplementedError("matrix_sqrth requires float32/64 or complex64/128")
     if len(shape) < 2 or shape[-1] != shape[-2] or any(n < 0 for n in shape):
         raise ValueError("matrix_sqrth needs statically shaped square matrices")
-    if shape[-1] > 32766:
+    if all(shape) and 1 + 6 * shape[-1] + 2 * shape[-1] ** 2 > 2**31 - 1:
         raise NotImplementedError("matrix exceeds the LP64 syevd work array limit")
     storage = ir.MemRefType.get(shape, elem)
     source = bufferization.ToBufferOp(storage, x).result
@@ -48,9 +48,15 @@ def polar(node, symbol_table):
         raise NotImplementedError("polar requires float32/64 or complex64/128")
     if len(shape) < 2 or shape[-2] < shape[-1] or any(n < 0 for n in shape):
         raise ValueError("polar requires static matrices with rows >= columns")
-    if max(shape[-2:]) > 32766:
-        raise NotImplementedError("matrix exceeds the supported LP64 workspace limit")
     rows, cols = shape[-2:]
+    # GESDD with JOBZ='S' uses quadratic work arrays. Complex GESDD also
+    # partitions a real work array using LAPACK INTEGER offsets.
+    if str(elem).startswith("complex"):
+        work = cols * max(5 * cols + 7, 2 * rows + 2 * cols + 1)
+    else:
+        work = 4 * cols * cols + 7 * cols
+    if all(shape) and max(rows * cols, work) > 2**31 - 1:
+        raise NotImplementedError("polar exceeds the LP64 GESDD workspace limit")
     hshape = [*shape[:-2], cols, cols]
     utype = ir.MemRefType.get(shape, elem)
     source = bufferization.ToBufferOp(utype, x).result

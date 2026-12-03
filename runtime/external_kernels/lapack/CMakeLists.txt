@@ -1,3 +1,7 @@
+# Older FindLAPACK versions ignore BLA_SIZEOF_INTEGER and can select ILP64.
+if(CMAKE_VERSION VERSION_LESS 3.22)
+  return()
+endif()
 set(BLA_SIZEOF_INTEGER 4)
 find_package(LAPACK QUIET)
 if(LAPACK_FOUND)

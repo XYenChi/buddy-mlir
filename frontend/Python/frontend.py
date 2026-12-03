@@ -1475,7 +1475,7 @@ class DynamoCompiler:
         if any(isinstance(n, (MatrixSqrthOp, LinalgPolarOp)) for n in graph.body):
             library = os.path.join(buddy_lib_base_path, "libbuddy_external_lapack" + lib_extension)
             if not os.path.isfile(library):
-                raise RuntimeError("Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth")
+                raise RuntimeError("Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth and linalg_polar")
             shared_libs.append(library)
             read_lapack_status = ctypes.CDLL(library).buddy_take_lapack_info
             read_lapack_status.restype = ctypes.c_int
@@ -1557,6 +1557,10 @@ class DynamoCompiler:
             ee.invoke(graph._func_name, output_slot, *input_slots)
             if read_lapack_status is not None:
                 info = read_lapack_status()
+                if info == -10000:
+                    raise RuntimeError("LAPACK workspace exceeds the LP64 size limit")
+                if info == -10001:
+                    raise MemoryError("could not allocate LAPACK workspace")
                 if info:
                     raise RuntimeError(f"LAPACK factorization failed with info={info}")
 
