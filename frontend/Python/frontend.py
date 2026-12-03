@@ -1468,12 +1468,17 @@ class DynamoCompiler:
         shared_libs.append(
             get_openmp_runtime_path(lib_base_path, lib_extension)
         )
-        buddy_lib_base_path = os.path.abspath(
-            os.path.join(path_prefix, "../../../lib")
-        )
+        def external_library(name):
+            # CMake places runtime libraries alongside python_packages; the
+            # wheel stages the same files under the sibling buddy_tools package.
+            root = Path(path_prefix).parents[1]
+            filename = name + lib_extension
+            build_library = root.parent / "lib" / filename
+            wheel_library = root / "buddy_tools" / "lib" / filename
+            return str(wheel_library if wheel_library.is_file() else build_library)
         read_lapack_status = None
         if any(isinstance(n, (MatrixSqrthOp, LinalgPolarOp)) for n in graph.body):
-            library = os.path.join(buddy_lib_base_path, "libbuddy_external_lapack" + lib_extension)
+            library = external_library("libbuddy_external_lapack")
             if not os.path.isfile(library):
                 raise RuntimeError("Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth and linalg_polar")
             shared_libs.append(library)
@@ -1484,9 +1489,7 @@ class DynamoCompiler:
         if self._enable_external_calls:
             for group_name in enabled_external_groups:
                 lib_name = EXTERNAL_CALL_GROUP_LIBS[group_name]
-                shared_libs.append(
-                    os.path.join(buddy_lib_base_path, lib_name + lib_extension)
-                )
+                shared_libs.append(external_library(lib_name))
 
         # Define execution engine.
         ee = ExecutionEngine(
