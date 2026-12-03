@@ -203,6 +203,7 @@ class DynamoCompiler:
             "_philox_uniform.default": PhiloxUniformOp,
             "_philox_normal.default": PhiloxNormalOp,
             "_philox_randint.default": PhiloxRandintOp,
+            "linalg_matrix_sqrth.default": MatrixSqrthOp,
             "_philox_key_split.default": PhiloxKeySplitOp,
             "neg.default": NegOp,
             "cat.default": CatOp,
@@ -1454,6 +1455,15 @@ class DynamoCompiler:
         buddy_lib_base_path = os.path.abspath(
             os.path.join(path_prefix, "../../../lib")
         )
+        read_lapack_status = None
+        if any(isinstance(n, MatrixSqrthOp) for n in graph.body):
+            library = os.path.join(buddy_lib_base_path, "libbuddy_external_lapack" + lib_extension)
+            if not os.path.isfile(library):
+                raise RuntimeError("Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth")
+            shared_libs.append(library)
+            read_lapack_status = ctypes.CDLL(library).buddy_take_lapack_info
+            read_lapack_status.restype = ctypes.c_int
+            read_lapack_status.argtypes = []
         enabled_external_groups = getattr(graph, "_enabled_external_groups", [])
         if self._enable_external_calls:
             for group_name in enabled_external_groups:
@@ -1529,6 +1539,10 @@ class DynamoCompiler:
             output_slot = ctypes.pointer(output_ptr)
 
             ee.invoke(graph._func_name, output_slot, *input_slots)
+            if read_lapack_status is not None:
+                info = read_lapack_status()
+                if info:
+                    raise RuntimeError(f"LAPACK factorization failed with info={info}")
 
             output_tensors = []
             for i in range(len(graph._output_memref)):

@@ -1,0 +1,8 @@
+set(BLA_SIZEOF_INTEGER 4)
+find_package(LAPACK QUIET)
+if(LAPACK_FOUND)
+  add_library(buddy_external_lapack SHARED MatrixSqrth.cpp)
+  target_compile_features(buddy_external_lapack PRIVATE cxx_std_17)
+  target_link_libraries(buddy_external_lapack PRIVATE LAPACK::LAPACK)
+  install(TARGETS buddy_external_lapack EXPORT BuddyMLIRTargets COMPONENT buddy_runtime)
+endif()
