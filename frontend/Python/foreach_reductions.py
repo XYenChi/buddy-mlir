@@ -35,7 +35,7 @@ def linalg_powsum(self, ord=2, dim=None, keepdim=False, *, dtype=None):
         else tuple(dim)
     )
     normalized = tuple(
-        axis + rank if axis < 0 and rank else axis for axis in dims
+        axis + max(rank, 1) if axis < 0 else axis for axis in dims
     )
     if any(axis < 0 or axis >= max(rank, 1) for axis in normalized):
         raise IndexError("Dimension out of range")
@@ -104,6 +104,8 @@ def linalg_powsum(self, ord=2, dim=None, keepdim=False, *, dtype=None):
         if result_dtype in (torch.float16, torch.bfloat16):
             value = value.to(torch.float32)
     powered = torch.pow(value.abs(), ord)
+    if rank == 0:
+        return powered.to(result_dtype)
     return torch.sum(powered, dim=dim, keepdim=keepdim).to(result_dtype)
 
 
