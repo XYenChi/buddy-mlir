@@ -1,3 +1,4 @@
+# REQUIRES: aten-_philox_uniform_.default
 # RUN: %PYTHON %s
 """Check keyed uniform generation and the in-place ATen contract."""
 

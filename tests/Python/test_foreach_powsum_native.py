@@ -1,3 +1,4 @@
+# REQUIRES: aten-_foreach_powsum.Scalar
 # RUN: %PYTHON %s
 import torch
 from torch._inductor.decomposition import decompositions

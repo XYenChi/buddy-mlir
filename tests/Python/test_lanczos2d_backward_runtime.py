@@ -1,3 +1,4 @@
+# REQUIRES: aten-_upsample_lanczos2d_aa_backward.default, aten-_upsample_lanczos2d_aa_backward.grad_input
 # RUN: %PYTHON %s | FileCheck %s
 # RUN: %PYTHON %s grad_input | FileCheck %s
 # CHECK: LANCZOS_PASS cases=6

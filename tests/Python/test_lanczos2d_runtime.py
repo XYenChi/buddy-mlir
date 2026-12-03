@@ -1,3 +1,4 @@
+# REQUIRES: aten-_upsample_lanczos2d_aa.default, aten-_upsample_lanczos2d_aa.out, aten-_upsample_lanczos2d_aa.vec
 # RUN: %PYTHON %s | FileCheck %s
 # RUN: %PYTHON %s vec | FileCheck %s
 # RUN: %PYTHON %s out | FileCheck %s

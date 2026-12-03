@@ -1,3 +1,4 @@
+# REQUIRES: aten-_philox_randint_.default
 # RUN: %PYTHON %s
 """Check keyed randint generation and the in-place ATen contract."""
 

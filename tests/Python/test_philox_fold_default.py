@@ -1,3 +1,4 @@
+# REQUIRES: aten-_philox_key_fold_in.default
 # RUN: %PYTHON %s
 """Exact CPU key operations, scalar Philox and hash_tensor through Buddy JIT."""
 

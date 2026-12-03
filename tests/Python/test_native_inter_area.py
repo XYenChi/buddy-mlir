@@ -1,3 +1,4 @@
+# REQUIRES: aten-_upsample_inter_area2d.default
 # RUN: %PYTHON %s
 import torch
 from torch._inductor.decomposition import decompositions

@@ -1,3 +1,4 @@
+# REQUIRES: aten-_philox_normal_.default
 # RUN: %PYTHON %s
 """Check keyed normal generation and the in-place ATen contract."""
 

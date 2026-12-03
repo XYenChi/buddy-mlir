@@ -1,3 +1,4 @@
+# REQUIRES: aten-linalg__powsum.default
 # RUN: %PYTHON %s
 import torch
 from torch._inductor.decomposition import decompositions

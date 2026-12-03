@@ -1,4 +1,4 @@
-# REQUIRES: buddy-lapack
+# REQUIRES: aten-linalg_polar.out, buddy-lapack, torch-lapack
 # RUN: %PYTHON %s
 import torch
 from torch._inductor.decomposition import decompositions
