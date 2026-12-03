@@ -169,6 +169,7 @@ class DynamoCompiler:
             "transpose.int": TransposeOp,
             "index.Tensor": IndexOp,
             "neg.default": NegOp,
+            "_neg_view_copy.default": NegOp,
             "cat.default": CatOp,
             "bmm.default": BatchMatmulOp,
             "triangular_solve.default": TriangularSolveOp,
