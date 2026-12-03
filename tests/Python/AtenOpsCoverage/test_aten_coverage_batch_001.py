@@ -744,8 +744,8 @@ CUSTOM_TEMPLATES.update(
         "broadcast_tensors.default": _template_broadcast_tensors,
         "bucketize.Tensor": _template_bucketize_tensor,
         "bucketize.Tensor_out": _template_bucketize_tensor_out,
-        # FakeTensor/meta for bucketize.Scalar currently calls Tensor.item() on meta tensors and crashes.
-        "bucketize.Scalar": _skip("dynamo_fake_tensor_bucketize_scalar_bug"),
+        "bucketize.Scalar": _template_bucketize_scalar,
+        # PyTorch FakeTensor registers this overload without its required out argument.
         "bucketize.Scalar_out": _skip(
             "dynamo_fake_tensor_bucketize_scalar_bug"
         ),
@@ -771,8 +771,8 @@ CUSTOM_TEMPLATES.update(
         "conv2d.padding": _template_conv2d_padding,
         "convolution.default": _template_convolution,
         "convolution.out": _template_convolution_out,
-        "convolution_backward.default": _skip("backward_not_supported"),
-        "convolution_backward.out": _skip("backward_not_supported"),
+        "convolution_backward.default": _template_convolution_backward,
+        "convolution_backward.out": _template_convolution_backward_out,
         "cauchy.default": _template_cauchy,
         "cauchy.out": _skip("randop_not_supported"),
         "cauchy_.default": _template_cauchy_inplace,

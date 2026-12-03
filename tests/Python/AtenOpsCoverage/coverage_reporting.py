@@ -148,6 +148,13 @@ def make_manifest(
     code_files = (
         "aten_coverage_runner.py",
         "aten_coverage_worker.py",
+        "antialias_reference_fixtures.py",
+        "aten_reference_fixtures.py",
+        "aten_special_reference_fixtures.py",
+        "verified_filled_reference_fixtures.py",
+        "backward_coverage_profiles.py",
+        "distance_reference_fixtures.py",
+        "activation_backward_profiles.py",
         "coverage_native.py",
         "coverage_reporting.py",
         "run_aten_coverage.py",

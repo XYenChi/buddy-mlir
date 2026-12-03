@@ -1,6 +1,6 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
-from aten_coverage_runner import run_aten_coverage_batch
 import torch
+from aten_coverage_runner import run_aten_coverage_batch
 
 CUSTOM_TEMPLATES = {}
 
@@ -446,15 +446,11 @@ CUSTOM_TEMPLATES.update(
         "sum.complex": _template_sum_complex,
         "svd.default": _skip("missing_linalg_svd"),
         "svd.U": _skip("missing_linalg_svd"),
-        "tanh_backward.default": _skip("backward_op"),
-        "tanh_backward.grad_input": _skip("backward_op"),
         "tensor_split.sections": _template_tensor_split_sections,
         "tensor_split.indices": _template_tensor_split_indices,
         "tensor_split.tensor_indices_or_sections": _skip(
             "dynamo_data_dependent_split"
         ),
-        "threshold_backward.default": _skip("backward_op"),
-        "threshold_backward.grad_input": _skip("backward_op"),
         "topk.default": _template_topk_default,
         "topk.values": _template_topk_values,
         "trace.default": _template_trace_default,

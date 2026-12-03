@@ -95,10 +95,20 @@ def mlir_element_type_get(type_name):
             return ir.ComplexType.get(ir.F64Type.get())
         case TensorDType.Int8:
             return ir.IntegerType.get_signless(8)
+        case TensorDType.UInt8:
+            return ir.IntegerType.get_unsigned(8)
+        case TensorDType.Int16:
+            return ir.IntegerType.get_signless(16)
         case TensorDType.Int32:
             return ir.IntegerType.get_signless(32)
         case TensorDType.Int64:
             return ir.IntegerType.get_signless(64)
+        case TensorDType.UInt16:
+            return ir.IntegerType.get_unsigned(16)
+        case TensorDType.UInt32:
+            return ir.IntegerType.get_unsigned(32)
+        case TensorDType.UInt64:
+            return ir.IntegerType.get_unsigned(64)
         case TensorDType.Bool:
             return ir.IntegerType.get_signless(1)
         case _:
@@ -125,6 +135,14 @@ def mlir_element_attr_get(type_name, value):
             return ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(8), int(value)
             )
+        case TensorDType.UInt8:
+            return ir.IntegerAttr.get(
+                ir.IntegerType.get_unsigned(8), int(value)
+            )
+        case TensorDType.Int16:
+            return ir.IntegerAttr.get(
+                ir.IntegerType.get_signless(16), int(value)
+            )
         case TensorDType.Int32:
             return ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(32), int(value)
@@ -133,6 +151,14 @@ def mlir_element_attr_get(type_name, value):
             return ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(64), int(value)
             )
+        case TensorDType.UInt16 | TensorDType.UInt32 | TensorDType.UInt64:
+            dtype = mlir_element_type_get(type_name)
+            unsigned = int(value)
+            if not 0 <= unsigned < 2**dtype.width:
+                raise OverflowError(
+                    f"unsigned {dtype.width}-bit literal out of range"
+                )
+            return ir.Attribute.parse(f"{unsigned} : {dtype}")
         case TensorDType.Bool:
             return ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(1), int(value)

@@ -880,14 +880,7 @@ if __name__ == "__main__":
         templates=CUSTOM_TEMPLATES,
         mode="graph",
     )
-    # Known backend failures stay visible in the coverage results.
-    check_graph_failures(
-        results,
-        {
-            "searchsorted.Scalar": "_BackendImportFailure: DataDependentOutputException:aten._local_scalar_dense.default",
-            "searchsorted.Scalar_out": "_BackendImportFailure: DataDependentOutputException:aten._local_scalar_dense.default",
-        },
-    )
+    check_graph_failures(results, {})
 # CHECK: SUMMARY pass=
 # CHECK: GRAPH_REGRESSION_CHECK
 # CHECK-SAME: unexpected_failures=0

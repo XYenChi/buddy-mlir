@@ -1,7 +1,6 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
-from aten_coverage_runner import run_aten_coverage_batch
 import torch
-
+from aten_coverage_runner import run_aten_coverage_batch
 
 CUSTOM_TEMPLATES = {}
 
@@ -740,28 +739,10 @@ CUSTOM_TEMPLATES.update(
         "randperm.generator_out": _skip("backend_ignores_generator_rng"),
         "reflection_pad1d.default": _template_reflection_pad1d_default,
         "reflection_pad1d.out": _template_reflection_pad1d_out,
-        "reflection_pad1d_backward.default": _skip(
-            "backend_missing_reflection_pad"
-        ),
-        "reflection_pad1d_backward.grad_input": _skip(
-            "backend_missing_reflection_pad"
-        ),
         "reflection_pad2d.default": _template_reflection_pad2d_default,
         "reflection_pad2d.out": _template_reflection_pad2d_out,
-        "reflection_pad2d_backward.default": _skip(
-            "backend_missing_reflection_pad"
-        ),
-        "reflection_pad2d_backward.grad_input": _skip(
-            "backend_missing_reflection_pad"
-        ),
         "reflection_pad3d.default": _template_reflection_pad3d_default,
         "reflection_pad3d.out": _template_reflection_pad3d_out,
-        "reflection_pad3d_backward.default": _skip(
-            "backend_missing_reflection_pad"
-        ),
-        "reflection_pad3d_backward.grad_input": _skip(
-            "backend_missing_reflection_pad"
-        ),
         "remainder.Scalar": _template_remainder_scalar,
         "remainder.Scalar_Tensor": _template_remainder_scalar_tensor,
         "remainder.Scalar_out": _template_remainder_scalar_out,
@@ -781,28 +762,10 @@ CUSTOM_TEMPLATES.update(
         "repeat_interleave.Tensor_out": _template_repeat_interleave_tensor_out,
         "replication_pad1d.default": _template_replication_pad1d_default,
         "replication_pad1d.out": _template_replication_pad1d_out,
-        "replication_pad1d_backward.default": _skip(
-            "backend_missing_replication_pad"
-        ),
-        "replication_pad1d_backward.grad_input": _skip(
-            "backend_missing_replication_pad"
-        ),
         "replication_pad2d.default": _template_replication_pad2d_default,
         "replication_pad2d.out": _template_replication_pad2d_out,
-        "replication_pad2d_backward.default": _skip(
-            "backend_missing_replication_pad"
-        ),
-        "replication_pad2d_backward.grad_input": _skip(
-            "backend_missing_replication_pad"
-        ),
         "replication_pad3d.default": _template_replication_pad3d_default,
         "replication_pad3d.out": _template_replication_pad3d_out,
-        "replication_pad3d_backward.default": _skip(
-            "backend_missing_replication_pad"
-        ),
-        "replication_pad3d_backward.grad_input": _skip(
-            "backend_missing_replication_pad"
-        ),
         "reshape.default": _template_reshape_default,
         "resize.default": _template_resize_default,
         "resize.out": _skip("functionalization_alias_nyi_resize_out"),

@@ -206,10 +206,26 @@ class OutputOp(Op):
         self._op_type = OpType.GetItemType
 
 
+class RuntimeAssertOp(Op):
+    """Require a singleton tensor to hold a nonzero value."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
 class ArangeOp(Op):
     def __init__(self) -> None:
         super().__init__()
         self._op_type = OpType.PlaceholderType
+
+
+class RangeOp(Op):
+    """Inclusive ATen range factory."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
 
 
 class ArangeStartStepOp(Op):
@@ -454,6 +470,26 @@ class AddCMulOp(Op):
         self._op_type = OpType.BroadcastType
 
 
+class AddCDivOp(Op):
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.BroadcastType
+
+
+class LdexpOp(Op):
+    """Multiply a tensor by two raised to the exponent tensor."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.BroadcastType
+
+
+class FmaOp(Op):
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.BroadcastType
+
+
 class AddMMOp(Op):
     def __init__(self) -> None:
         super().__init__()
@@ -604,6 +640,12 @@ class GruOp(Op):
     def __init__(self) -> None:
         super().__init__()
         self._op_type = OpType.Unfusable
+
+
+class RangeLogspaceOp(Op):
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.PlaceholderType
 
 
 class IotaOp(Op):
@@ -1402,6 +1444,30 @@ class NativeBatchNormLegitNoTrainingOp(Op):
         self._op_type = OpType.ReduceType
 
 
+class PhiloxUniformTensorOp(Op):
+    """Stateless Philox uniform distribution with tensor bounds."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class PhiloxKeyOp(Op):
+    """Stateless Philox key split and fold-in operations."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class HashTensorOp(Op):
+    """Unsigned XOR reduction of converted tensor bits."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
 class NativeDropoutOp(Op):
     """
     Native dropout operation.
@@ -1431,6 +1497,38 @@ class Col2imOp(Op):
     Col2im operation (column to image).
     Implements aten.col2im: Rearranges columns back into image blocks.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReshapeType
+
+
+class UpsampleInterpolatedBackwardOp(Op):
+    """Ordered linear and cubic interpolation gradients in one to three dimensions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class UpsampleNearestBackwardOp(Op):
+    """Ordered nearest/exact gradient accumulation in one to three dimensions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class UpsampleAntialias2dBackwardOp(Op):
+    """Ordered two-dimensional antialias gradient accumulation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class UpsampleAntialias2dOp(Op):
+    """Separable two-dimensional antialias interpolation."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -2562,6 +2660,15 @@ class AdaptiveAvgPool2dBackwardOp(Op):
         self._layout = "NCHW"
 
 
+class AdaptiveAvgPool3dBackwardOp(Op):
+    """Backward gradient for 3D adaptive average pooling."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+        self._layout = "NCDHW"
+
+
 class AvgPool2dBackwardOp(Op):
     """
     Backward pass for average pooling 2D.
@@ -2639,30 +2746,12 @@ class EmbeddingDenseBackwardOp(Op):
         self._op_type = OpType.Unfusable
 
 
-class MaxPool2dWithIndicesBackwardOp(Op):
-    """
-    Backward pass for max pooling 2D with indices.
-    Implements aten.max_pool2d_with_indices_backward:
-    Scatters gradients to positions specified by indices.
-
-    Args:
-        grad_output: Gradient from upstream
-        self: Original input tensor
-        kernel_size: Pooling kernel size [kH, kW]
-        stride: Pooling stride [sH, sW]
-        padding: Padding [pH, pW]
-        dilation: Dilation [dH, dW]
-        ceil_mode: Whether to use ceil for output size
-        indices: Indices from forward max_pool2d_with_indices
-
-    Returns:
-        grad_input: Gradient w.r.t. input
-    """
+class IndexedMaxPoolBackwardOp(Op):
+    """Accumulate indexed max-pooling gradients in spatial order."""
 
     def __init__(self) -> None:
         super().__init__()
         self._op_type = OpType.Unfusable
-        self._layout = "NCHW"
 
 
 class NativeGroupNormBackwardOp(Op):
@@ -2755,6 +2844,14 @@ class BitwiseXorScalarOp(Op):
 # === Padding Operations ===
 
 
+class PaddingBackwardOp(Op):
+    """Ordered reflection or replication padding gradients."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
 class ReflectionPad1dOp(Op):
     """1D reflection padding"""
 
@@ -2835,6 +2932,22 @@ class CdistForwardOp(Op):
 
 class PdistForwardOp(Op):
     """Compute pairwise distance within a set of vectors"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class CdistBackwardOp(Op):
+    """Gradient with respect to expanded X1 using cached cross distances."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class PdistBackwardOp(Op):
+    """Gradient of the upper-triangle pair-distance result."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -2991,6 +3104,14 @@ class GridSampler3dOp(Op):
     def __init__(self) -> None:
         super().__init__()
         self._op_type = OpType.ReshapeType
+
+
+class HistogramLinspaceOp(Op):
+    """Generate rounded, equally spaced histogram bin edges."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.Unfusable
 
 
 class HistcOp(Op):

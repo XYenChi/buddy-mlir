@@ -1,6 +1,6 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
-from aten_coverage_runner import run_aten_coverage_batch
 import torch
+from aten_coverage_runner import run_aten_coverage_batch
 
 CUSTOM_TEMPLATES = {}
 
@@ -538,8 +538,6 @@ CUSTOM_TEMPLATES.update(
         "upsample_nearest2d.vec": _template_upsample_nearest2d_vec,
         "upsample_nearest2d.out": _template_upsample_nearest2d_out,
         "upsample_nearest2d.vec_out": _template_upsample_nearest2d_vec_out,
-        "upsample_nearest2d_backward.default": _skip("backward_op"),
-        "upsample_nearest2d_backward.grad_input": _skip("backward_op"),
         "upsample_nearest3d.default": _template_upsample_nearest3d_default,
         "upsample_nearest3d.vec": _template_upsample_nearest3d_vec,
         "upsample_nearest3d.out": _template_upsample_nearest3d_out,

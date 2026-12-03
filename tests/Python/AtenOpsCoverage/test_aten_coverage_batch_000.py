@@ -95,44 +95,14 @@ def _template_baddbmm():
     return [bias, batch1, batch2], {}
 
 
-def _template_adaptive_max_pool2d_backward_grad_input():
-    x = torch.randn(1, 1, 4, 4, dtype=torch.float32)
-    grad_output = torch.randn(1, 1, 2, 2, dtype=torch.float32)
-    indices = torch.zeros(1, 1, 2, 2, dtype=torch.int64)
-    grad_input = torch.empty_like(x)
-    return [grad_output, x, indices], {"grad_input": grad_input}
-
-
-def _template_adaptive_max_pool3d_backward_grad_input():
-    x = torch.randn(1, 1, 4, 4, 4, dtype=torch.float32)
-    grad_output = torch.randn(1, 1, 2, 2, 2, dtype=torch.float32)
-    indices = torch.zeros(1, 1, 2, 2, 2, dtype=torch.int64)
-    grad_input = torch.empty_like(x)
-    return [grad_output, x, indices], {"grad_input": grad_input}
-
-
 def _template_adaptive_max_pool2d_default():
     x = torch.randn(1, 1, 4, 4, dtype=torch.float32)
     return [x, (2, 2)], {}
 
 
-def _template_adaptive_max_pool2d_backward_default():
-    x = torch.randn(1, 1, 4, 4, dtype=torch.float32)
-    grad_output = torch.randn(1, 1, 2, 2, dtype=torch.float32)
-    indices = torch.zeros(1, 1, 2, 2, dtype=torch.int64)
-    return [grad_output, x, indices], {}
-
-
 def _template_adaptive_max_pool3d_default():
     x = torch.randn(1, 1, 4, 4, 4, dtype=torch.float32)
     return [x, (2, 2, 2)], {}
-
-
-def _template_adaptive_max_pool3d_backward_default():
-    x = torch.randn(1, 1, 4, 4, 4, dtype=torch.float32)
-    grad_output = torch.randn(1, 1, 2, 2, 2, dtype=torch.float32)
-    indices = torch.zeros(1, 1, 2, 2, 2, dtype=torch.int64)
-    return [grad_output, x, indices], {}
 
 
 def _template_all_any_out_dim():
@@ -495,8 +465,6 @@ CUSTOM_TEMPLATES.update(
         "aminmax.out": _template_aminmax_out_scalar,
         "addmm_.default": _template_addmm,
         "addmv_.default": _template_addmv,
-        "adaptive_max_pool2d_backward.grad_input": _template_adaptive_max_pool2d_backward_grad_input,
-        "adaptive_max_pool3d_backward.grad_input": _template_adaptive_max_pool3d_backward_grad_input,
         "all.out": _template_all_any_out_dim,
         "all.all_out": _template_all_any_out_nodim,
         "any.out": _template_all_any_out_dim,
@@ -553,14 +521,12 @@ CUSTOM_TEMPLATES.update(
         ),
         "adaptive_max_pool2d.default": _template_adaptive_max_pool2d_default,
         "adaptive_max_pool2d.out": lambda: _template_pool_out("2d"),
-        "adaptive_max_pool2d_backward.default": _template_adaptive_max_pool2d_backward_default,
         "avg_pool2d.default": _template_avg_pool2d,
         "avg_pool2d.out": _template_avg_pool2d_out,
         "avg_pool2d_backward.default": _template_avg_pool2d_backward,
         "avg_pool2d_backward.grad_input": _template_avg_pool2d_backward_out,
         "adaptive_max_pool3d.default": _template_adaptive_max_pool3d_default,
         "adaptive_max_pool3d.out": lambda: _template_pool_out("3d"),
-        "adaptive_max_pool3d_backward.default": _template_adaptive_max_pool3d_backward_default,
         "avg_pool3d.default": _template_avg_pool3d,
         "avg_pool3d.out": _template_avg_pool3d_out,
         "avg_pool3d_backward.default": _template_avg_pool3d_backward,

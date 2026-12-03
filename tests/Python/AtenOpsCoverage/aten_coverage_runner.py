@@ -17,16 +17,26 @@ import re
 import traceback
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import torch
+from antialias_reference_fixtures import antialias_vec_fixture
+from aten_reference_fixtures import reference_fixture
+from aten_special_reference_fixtures import (
+    verified_polynomial_fixture,
+    verified_special_out_fixture,
+    verified_special_scalar_binary_fixture,
+)
+from backward_coverage_profiles import verified_backward_templates
 from coverage_reporting import (
     RESULT_SCHEMA_VERSION,
     comparison_policy,
     validate_catalog_entries,
 )
+from distance_reference_fixtures import distance_backward_templates
+from verified_filled_reference_fixtures import verified_filled_fixture
 
 try:
     import torch._inductor.lowering  # noqa: F401
@@ -77,13 +87,65 @@ METADATA_ONLY_BASE_OPS = {
     "uniform_",
     "cauchy",
     "cauchy_",
-    "special_airy_ai",
-    "special_bessel_y0",
-    "special_bessel_y1",
     "rrelu_with_noise",
     "rrelu_with_noise_",
     "rrelu_with_noise_functional",
 }
+_ADDITIONAL_BACKWARD_TEMPLATES = {
+    **verified_backward_templates(),
+    **distance_backward_templates(),
+}
+
+# Only these original curated fixtures were verified in both graph and strict JIT.
+# A matching overload without its explicit fixture remains outside this evidence.
+VERIFIED_CURATED_BACKWARD_OVERLOADS = frozenset(
+    {
+        "convolution_backward.default",
+        "convolution_backward.out",
+        "avg_pool2d_backward.default",
+        "avg_pool2d_backward.grad_input",
+        "batch_norm_backward.default",
+        "binary_cross_entropy_backward.grad_input",
+        "diagonal_backward.default",
+        "diagonal_backward.out",
+        "elu_backward.default",
+        "elu_backward.grad_input",
+        "glu_backward.default",
+        "glu_backward.grad_input",
+        "hardtanh_backward.default",
+        "hardtanh_backward.grad_input",
+        "leaky_relu_backward.default",
+        "leaky_relu_backward.grad_input",
+        "log_sigmoid_backward.default",
+        "log_sigmoid_backward.grad_input",
+        "max_pool2d_with_indices_backward.default",
+        "max_pool2d_with_indices_backward.grad_input",
+        "native_batch_norm_backward.default",
+        "native_batch_norm_backward.out",
+        "native_group_norm_backward.default",
+        "native_group_norm_backward.out",
+        "native_layer_norm_backward.default",
+        "native_layer_norm_backward.out",
+        "nll_loss2d_backward.default",
+        "nll_loss2d_backward.grad_input",
+        "nll_loss_backward.default",
+        "nll_loss_backward.grad_input",
+        "rrelu_with_noise_backward.default",
+        "rrelu_with_noise_backward.out",
+        "select_backward.default",
+        "select_backward.out",
+        "sigmoid_backward.grad_input",
+        "silu_backward.grad_input",
+        "slice_backward.default",
+        "slice_backward.out",
+        "smooth_l1_loss_backward.grad_input",
+        "soft_margin_loss_backward.grad_input",
+        "softplus_backward.grad_input",
+        "unfold_backward.default",
+        "unfold_backward.out",
+    }
+)
+
 INTEGER_RUNTIME_BASE_OPS = {
     "bitwise_and",
     "bitwise_left_shift",
@@ -109,9 +171,7 @@ NUMERIC_RUNTIME_UNSUPPORTED_OVERLOADS = {
     "div.default",
     "fmod.default",
     "frexp.default",
-    "index_reduce_.default",
     "mvlgamma_.default",
-    "scatter_reduce_.two",
 }
 NUMERIC_KNOWN_LONG_TAIL_FAIL_OVERLOADS = {
     "linalg_eig.default",
@@ -131,9 +191,30 @@ NUMERIC_KNOWN_LONG_TAIL_FAIL_OVERLOADS = {
     "svd.default",
 }
 NUMERIC_STRING_ARG_ALLOWED_OVERLOADS = {
+    "_assert_async.msg",
+    "_convolution_mode.default",
+    "conv1d.padding",
+    "conv2d.padding",
+    "conv3d.padding",
+    "einsum.default",
+    "gelu_backward.default",
+    "gelu_backward.grad_input",
     "index_reduce.default",
+    "index_reduce.out",
     "index_reduce_.default",
+    "linalg_matrix_norm.str_ord",
+    "linalg_matrix_norm.str_ord_out",
+    "linalg_norm.ord_str",
+    "linalg_norm.ord_str_out",
+    "meshgrid.indexing",
+    "scatter.reduce",
+    "scatter.reduce_out",
+    "scatter.value_reduce",
+    "scatter.value_reduce_out",
+    "scatter_.reduce",
+    "scatter_.value_reduce",
     "scatter_reduce.two",
+    "scatter_reduce.two_out",
     "scatter_reduce_.two",
     "segment_reduce.default",
 }
@@ -163,6 +244,14 @@ NUMERIC_PRIORITY_TEMPLATE_OVERLOADS = {
     "mvlgamma.default",
     "mvlgamma_.default",
     "native_batch_norm.default",
+    "native_batch_norm.out",
+    "_native_batch_norm_legit.default",
+    "_native_batch_norm_legit.out",
+    "_native_batch_norm_legit.no_stats",
+    "_native_batch_norm_legit.no_stats_out",
+    "_native_batch_norm_legit_functional.default",
+    "_native_batch_norm_legit_no_training.default",
+    "_native_batch_norm_legit_no_training.out",
     "new_empty_strided.default",
     "norm.ScalarOpt_dim",
     "rand.default",
@@ -220,7 +309,10 @@ _ENUM_INT_DEFAULTS = {
     "memory_format": torch.contiguous_format,
 }
 
+_DYNAMIC_SCALAR_RESULT_OPS = {"item.default", "_local_scalar_dense.default"}
+
 _DYNAMIC_OUTPUT_SHAPE_OPS = {
+    "argwhere.default",
     "masked_select.default",
     "masked_select.out",
     "nonzero.default",
@@ -241,13 +333,17 @@ def _maybe_capture_dynamic_output_shape_ops(name: str):
     if cfg is None:
         yield
         return
-    attr = "capture_dynamic_output_shape_ops"
+    attr = (
+        "capture_scalar_outputs"
+        if name in _DYNAMIC_SCALAR_RESULT_OPS
+        else "capture_dynamic_output_shape_ops"
+    )
     if not hasattr(cfg, attr):
         yield
         return
 
     old = getattr(cfg, attr)
-    if name in _DYNAMIC_OUTPUT_SHAPE_OPS:
+    if name in (_DYNAMIC_OUTPUT_SHAPE_OPS | _DYNAMIC_SCALAR_RESULT_OPS):
         setattr(cfg, attr, True)
     try:
         yield
@@ -482,8 +578,9 @@ def _is_out_tensor_arg(arg: torch._C.Argument, t_lower: str) -> bool:
         return False
     # Prefer schema aliasing info when available (covers kwarg-only out tensors
     # like `aminmax.out(min=..., max=...)`).
-    if getattr(arg, "is_out", False):
-        return True
+    is_out = getattr(arg, "is_out", None)
+    if is_out is not None:
+        return is_out
     return (
         arg.name == "out"
         or arg.name.startswith("out")
@@ -520,6 +617,8 @@ def _infer_arg_value(
     # Prefer non-zero sizes for shape-like scalar parameters to avoid
     # generating empty tensors that can trigger backend conversion issues in
     # numeric validation (e.g., aten.eye.* with n=0).
+    if t_lower in ("int", "symint") and arg.name == "window_length":
+        return 8
     if t_lower in ("int", "symint") and arg.name in ("n", "m", "rows", "cols"):
         return 2
 
@@ -549,6 +648,9 @@ def build_inputs(
             kwargs[arg.name] = val
         else:
             args.append(val)
+    base_op = _canonical_base_op(getattr(schema, "name", "").split("::")[-1])
+    if base_op in INTEGER_RUNTIME_BASE_OPS:
+        args, kwargs = _normalize_numeric_runtime_inputs(base_op, args, kwargs)
     return True, "", args, kwargs
 
 
@@ -575,6 +677,20 @@ def _resolve_aten_op(entry: CoverageEntry) -> Any:
 
 
 def _canonical_base_op(op_name: str) -> str:
+    if op_name.startswith("__") and op_name.endswith("__"):
+        method = op_name[2:-2]
+        aliases = {
+            "and": "bitwise_and",
+            "or": "bitwise_or",
+            "xor": "bitwise_xor",
+            "invert": "bitwise_not",
+            "lshift": "bitwise_left_shift",
+            "rshift": "bitwise_right_shift",
+        }
+        if method.startswith("i") and method[1:] in aliases:
+            method = method[1:]
+        if method in aliases:
+            return aliases[method]
     return op_name[:-1] if op_name.endswith("_") else op_name
 
 
@@ -691,22 +807,36 @@ def _priority_numeric_template(
         x = torch.randn(3, 4, dtype=torch.float32)
         return [x, 1, False], {}
 
-    if name == "native_batch_norm.default":
+    packet = name.partition(".")[0]
+    if packet in {
+        "native_batch_norm",
+        "_native_batch_norm_legit",
+        "_native_batch_norm_legit_functional",
+        "_native_batch_norm_legit_no_training",
+    }:
         x = torch.randn(2, 3, 4, 4, dtype=torch.float32)
-        weight = torch.ones(3, dtype=torch.float32)
-        bias = torch.zeros(3, dtype=torch.float32)
-        running_mean = torch.zeros(3, dtype=torch.float32)
-        running_var = torch.ones(3, dtype=torch.float32)
-        return [
-            x,
-            weight,
-            bias,
-            running_mean,
-            running_var,
-            True,
-            0.1,
-            1e-5,
-        ], {}
+        weight = torch.ones(3, dtype=x.dtype)
+        bias = torch.zeros(3, dtype=x.dtype)
+        args = [x, weight, bias]
+        overload = name.partition(".")[2]
+        if overload not in {"no_stats", "no_stats_out"}:
+            args.extend((torch.zeros_like(weight), torch.ones_like(weight)))
+        training = packet != "_native_batch_norm_legit_no_training"
+        if training:
+            args.append(True)
+        args.extend((0.1, 1e-5))
+        out_names = ()
+        if overload in {"out", "no_stats_out"}:
+            if training:
+                out_names = ("out", "save_mean", "save_invstd")
+            else:
+                out_names = ("out0", "out1", "out2")
+        out_stats = weight if training else weight[:0]
+        kwargs = {
+            operand: torch.empty_like(value)
+            for operand, value in zip(out_names, (x, out_stats, out_stats))
+        }
+        return args, kwargs
 
     if name == "new_empty_strided.default":
         x = torch.zeros(1, dtype=torch.float32)
@@ -1454,17 +1584,200 @@ def _import_exception_numeric_template(
     return None
 
 
+def _tensor_list_type(type_value: Any) -> bool:
+    return _normalize_type(str(type_value)) in ("list[tensor]", "tensor[]")
+
+
+def _out_arguments(schema):
+    return [
+        argument
+        for argument in schema.arguments
+        if _is_out_tensor_arg(argument, _normalize_type(str(argument.type)))
+    ]
+
+
+def _functional_out_target(schema):
+    """Find an unambiguous functional overload with the same input contract."""
+
+    def signature(arguments):
+        return [
+            (
+                argument.name,
+                str(argument.type),
+                argument.kwarg_only,
+                _has_default_value(argument),
+                repr(argument.default_value),
+            )
+            for argument in arguments
+        ]
+
+    outs = _out_arguments(schema)
+    out_names = {argument.name for argument in outs}
+    inputs = [
+        argument
+        for argument in schema.arguments
+        if argument.name not in out_names
+    ]
+    namespace, packet_name = schema.name.split("::", 1)
+    packet = getattr(getattr(torch.ops, namespace), packet_name)
+    candidates = []
+    for overload in packet.overloads():
+        target = getattr(packet, overload)
+        candidate = target._schema
+        input_names = {argument.name for argument in inputs}
+        common = [
+            argument
+            for argument in candidate.arguments
+            if argument.name in input_names
+        ]
+        extra = [
+            argument
+            for argument in candidate.arguments
+            if argument.name not in input_names
+        ]
+        if (
+            not candidate.is_mutable
+            and not _out_arguments(candidate)
+            and signature(common) == signature(inputs)
+            and all(
+                argument.kwarg_only
+                and _has_default_value(argument)
+                and argument.name in {"dtype", "layout", "device", "pin_memory"}
+                for argument in extra
+            )
+        ):
+            candidates.append(target)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _reference_state_objects(value):
+    if isinstance(value, (torch.Tensor, torch.Generator, torch.device)):
+        yield value
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _reference_state_objects(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _reference_state_objects(item)
+
+
+def _reference_out_inputs(name, schema, templates):
+    """Derive out cardinality, shape and dtype from a real functional result.
+
+    No output length is guessed. Unsupported or ambiguous schema bindings keep
+    the existing fallback. Actual reference failures retain the same explicit
+    eager diagnostic as numeric coverage, and never receive JIT credit.
+    """
+    outs = _out_arguments(schema)
+    if not outs:
+        return None
+    target = _functional_out_target(schema)
+    if target is None or len(target._schema.returns) != len(outs):
+        return None
+    functional_name = str(target).removeprefix("aten.")
+    inputs = _get_inputs_for_op(functional_name, target._schema, templates)
+    if isinstance(inputs, Result):
+        return replace(inputs, name=name)
+    args, kwargs = inputs
+    state_objects = list(_reference_state_objects((args, kwargs)))
+    if any(
+        (value.type if isinstance(value, torch.device) else value.device.type)
+        != "cpu"
+        for value in state_objects
+    ):
+        return Result.fail(name, "input_gen:out_reference_requires_cpu")
+    generators = {
+        id(value): value
+        for value in state_objects
+        if isinstance(value, torch.Generator)
+    }
+    generator_states = {
+        key: generator.get_state().clone()
+        for key, generator in generators.items()
+    }
+    try:
+        with torch.random.fork_rng(devices=[]):
+            reference = target(*clone_inputs(args), **clone_inputs(kwargs))
+    except Exception as error:
+        return Result.skip(
+            name, f"reference_eager:{type(error).__name__}:{error}"
+        )
+    finally:
+        for key, generator in generators.items():
+            generator.set_state(generator_states[key])
+    values = [reference] if len(outs) == 1 else reference
+    if not isinstance(values, (tuple, list)) or len(values) != len(outs):
+        return None
+    generated = {}
+    for argument, value in zip(outs, values):
+        if _tensor_list_type(argument.type):
+            if not isinstance(value, (tuple, list)) or not all(
+                isinstance(item, torch.Tensor) for item in value
+            ):
+                return None
+            tensors = value
+        elif isinstance(value, torch.Tensor):
+            tensors = [value]
+        else:
+            return None
+        if any(item.device.type != "cpu" for item in tensors):
+            return Result.fail(name, "input_gen:out_reference_requires_cpu")
+        if any(item.layout != torch.strided for item in tensors):
+            return None
+        buffers = [torch.empty_like(item) for item in tensors]
+        generated[argument.name] = (
+            buffers if _tensor_list_type(argument.type) else buffers[0]
+        )
+    input_names = {argument.name for argument in schema.arguments} - {
+        argument.name for argument in outs
+    }
+    call_kwargs = {
+        key: value for key, value in kwargs.items() if key in input_names
+    }
+    return args, {**call_kwargs, **generated}
+
+
+_ASSERTION_SCHEMAS = {
+    "_assert_async.default": "aten::_assert_async(Tensor self) -> ()",
+    "_assert_async.msg": "aten::_assert_async.msg(Tensor self, str assert_msg) -> ()",
+}
+
+
 def _get_inputs_for_op(
     name: str,
     schema: torch._C.FunctionSchema,
     templates: dict[str, Any],
 ) -> Result | tuple[Args, Kwargs]:
-    if name in templates:
+    if name in templates or name in _ADDITIONAL_BACKWARD_TEMPLATES:
+        template = templates.get(name, _ADDITIONAL_BACKWARD_TEMPLATES.get(name))
         try:
-            args, kwargs = templates[name]()
+            args, kwargs = template()
             return args, kwargs
         except Exception as e:
+            special = verified_polynomial_fixture(name, schema, e)
+            if special is None:
+                special = verified_special_out_fixture(name, schema, e)
+            if special is None:
+                special = verified_special_scalar_binary_fixture(
+                    name, schema, e
+                )
+            if special is not None:
+                return special
+            filled = verified_filled_fixture(
+                name,
+                schema,
+                e,
+                lambda: _reference_out_inputs(name, schema, templates),
+            )
+            if filled is not None:
+                return filled
             return Result.skip(name, f"template:{e}")
+
+    if _ASSERTION_SCHEMAS.get(name) == str(schema):
+        args = [torch.tensor([True])]
+        if name == "_assert_async.msg":
+            args.append("coverage test guard")
+        return args, {}
 
     priority = _priority_numeric_template(name)
     if priority is not None:
@@ -1473,6 +1786,18 @@ def _get_inputs_for_op(
     import_exception_template = _import_exception_numeric_template(name)
     if import_exception_template is not None:
         return import_exception_template
+
+    reference = reference_fixture(name, schema)
+    if reference is not None:
+        return reference
+
+    reference_out_inputs = _reference_out_inputs(name, schema, templates)
+    if reference_out_inputs is not None:
+        return reference_out_inputs
+
+    antialias = antialias_vec_fixture(name, schema)
+    if antialias is not None:
+        return antialias
 
     ok, msg, args, kwargs = build_inputs(schema)
     if not ok:
@@ -1729,6 +2054,79 @@ def _classify_import_exception(tb: str, op_name: str) -> str | None:
     return None
 
 
+def _explicit_scalar_fx_result(name, op, compiler, *, mode):
+    schema = op._schema
+    if (
+        len(schema.returns) != 1
+        or str(schema.returns[0].type)
+        not in ("float", "int", "number", "complex", "bool")
+        or any(
+            str(argument.type)
+            not in ("float", "int", "number", "complex", "bool", "List[float]")
+            for argument in schema.arguments
+        )
+    ):
+        return None
+
+    from buddy.compiler.scalar_runtime import (
+        scalar_fx,
+        scalar_input_profiles,
+        supported_scalar_overloads,
+    )
+
+    if op not in supported_scalar_overloads():
+        return None
+    try:
+        profiles = scalar_input_profiles(op)
+        for input_types, samples in profiles:
+            compiled = compiler.compile_scalar_fx(
+                scalar_fx(op, input_types=input_types)
+            )
+            if compiled.lowered_targets != (str(op),):
+                return Result.fail(
+                    name, "scalar_runtime:unexpected_lowered_targets"
+                )
+            if mode != "numeric":
+                continue
+            expected = [op(*args) for args in samples]
+            if len(expected) < 2 or len(set(expected)) < 2:
+                return Result.fail(
+                    name, "scalar_runtime:constant_reference_samples"
+                )
+            for args, reference in zip(samples, expected):
+                valid, reason, items = _flatten_outputs(reference)
+                if not valid:
+                    return Result.fail(name, reason)
+                failure = _check_numeric_outputs(
+                    name, items, compiled(*args), args, {}, metadata_only=False
+                )
+                if failure.status != "pass":
+                    return failure
+        evidence = (
+            "jit_reference_value_comparison"
+            if mode == "numeric"
+            else "graph_import_and_lowering_only"
+        )
+        reason = "runtime:explicit_scalar_fx"
+        if any(str(argument.type) == "number" for argument in schema.arguments):
+            profile_names = ",".join(
+                "_".join(kind.__name__ for kind in kinds)
+                for kinds, _ in profiles
+            )
+            supports_complex = any(complex in kinds for kinds, _ in profiles)
+            unsupported = "bool" if supports_complex else "bool,complex"
+            reason += (
+                f";input_profiles={profile_names};unsupported={unsupported}"
+            )
+        return replace(
+            Result.passed(name, evidence_kind=evidence), reason=reason
+        )
+    except Exception as error:
+        return Result.fail(
+            name, f"scalar_runtime:{type(error).__name__}:{error}"
+        )
+
+
 def run_aten_op(
     name: str,
     entry: CoverageEntry,
@@ -1736,7 +2134,14 @@ def run_aten_op(
     templates: dict[str, Any],
 ) -> Result:
     op_name = entry.get("op") or name.split(".")[0]
-    if isinstance(op_name, str) and "backward" in op_name:
+    if (
+        isinstance(op_name, str)
+        and "backward" in op_name
+        and name not in _ADDITIONAL_BACKWARD_TEMPLATES
+        and not (
+            name in VERIFIED_CURATED_BACKWARD_OVERLOADS and name in templates
+        )
+    ):
         return Result.skip(name, "skip:backward")
 
     reason = get_skip_reason(entry.get("notes", ""))
@@ -1749,6 +2154,12 @@ def run_aten_op(
         return Result.skip(name, f"lookup:{e}")
 
     schema = op._schema  # type: ignore[attr-defined]
+    if comparison_policy() == "strict":
+        scalar_result = _explicit_scalar_fx_result(
+            name, op, dynamo_compiler, mode="graph"
+        )
+        if scalar_result is not None:
+            return scalar_result
     inputs = _get_inputs_for_op(name, schema, templates)
     if isinstance(inputs, Result):
         return inputs
@@ -1978,6 +2389,33 @@ def _assert_tensor_metadata_equal(
 
 
 def _assert_scalar_close(expected: Any, actual: Any) -> None:
+    import math
+
+    strict = comparison_policy() == "strict"
+
+    def special_float_equal(exp, act):
+        if math.isnan(exp) or math.isnan(act):
+            if math.isnan(exp) and math.isnan(act):
+                return True
+            raise AssertionError(
+                f"scalar_mismatch expected={exp!r} actual={act!r}"
+            )
+        if math.isinf(exp) or math.isinf(act):
+            if exp == act:
+                return True
+            raise AssertionError(
+                f"scalar_mismatch expected={exp!r} actual={act!r}"
+            )
+        if (
+            exp == 0
+            and act == 0
+            and math.copysign(1.0, exp) != math.copysign(1.0, act)
+        ):
+            raise AssertionError(
+                f"scalar_signed_zero_mismatch expected={exp!r} actual={act!r}"
+            )
+        return False
+
     if isinstance(expected, complex) or isinstance(actual, complex):
         if not (isinstance(expected, complex) and isinstance(actual, complex)):
             raise AssertionError(
@@ -1986,6 +2424,40 @@ def _assert_scalar_close(expected: Any, actual: Any) -> None:
         exp = complex(expected)
         act = complex(actual)
         rtol, atol = _dtype_tolerances(torch.float32)
+        if strict:
+            finite_parts = []
+            for label, exp_part, act_part in (
+                ("real", exp.real, act.real),
+                ("imag", exp.imag, act.imag),
+            ):
+                try:
+                    special = special_float_equal(exp_part, act_part)
+                except AssertionError as error:
+                    raise AssertionError(f"complex_{label}:{error}") from error
+                if not special:
+                    finite_parts.append((exp_part, act_part))
+            if not finite_parts:
+                return
+            # Keep the existing complex norm and tolerances for finite values.
+            # Scaling avoids an infinite magnitude/threshold for finite f64
+            # components. Matched NaN/Inf components cannot mask finite errors.
+            scale = max(abs(value) for pair in finite_parts for value in pair)
+            if scale == 0:
+                return
+            diff = math.hypot(
+                *(
+                    act_part / scale - exp_part / scale
+                    for exp_part, act_part in finite_parts
+                )
+            )
+            tolerance = atol / scale + rtol * math.hypot(
+                *(exp_part / scale for exp_part, _ in finite_parts)
+            )
+            if diff > tolerance:
+                raise AssertionError(
+                    f"scalar_allclose_failed scaled_diff={diff} scaled_tolerance={tolerance}"
+                )
+            return
         diff = abs(act - exp)
         if diff > (atol + rtol * abs(exp)):
             raise AssertionError(
@@ -2011,6 +2483,8 @@ def _assert_scalar_close(expected: Any, actual: Any) -> None:
 
     exp = float(expected)
     act = float(actual)
+    if strict and special_float_equal(exp, act):
+        return
     if exp != exp or act != act:  # NaN handling without importing math.
         if exp != exp and act != act:
             return
@@ -2324,6 +2798,228 @@ def _check_random_metadata_semantics(
     return None
 
 
+# These operators can return extra AOT state or intermediates. Compare the
+# public callable, which reconstructs user outputs and writes state back.
+_PUBLIC_AOT_NUMERIC_OPS = frozenset(
+    {"native_batch_norm.default", "native_batch_norm.out", "gru.input"}
+    | _ASSERTION_SCHEMAS.keys()
+    | _DYNAMIC_SCALAR_RESULT_OPS
+    | _DYNAMIC_OUTPUT_SHAPE_OPS
+)
+
+
+def _written_arguments(schema, args, kwargs):
+    unannotated = (
+        {"running_mean", "running_var"}
+        if schema.name == "aten::native_batch_norm"
+        else ()
+    )
+    positional_names = (
+        argument.name
+        for argument in schema.arguments
+        if not argument.kwarg_only
+    )
+    values = dict(zip(positional_names, args))
+    values.update(kwargs)
+    return {
+        argument.name: values.get(argument.name)
+        for argument in schema.arguments
+        if argument.name in unannotated
+        or (argument.alias_info is not None and argument.alias_info.is_write)
+    }
+
+
+def _compare_written_arguments(
+    name, expected, actual, *, metadata_only, require_tensor=False
+):
+    checked_tensor = False
+    for argument, expected_value in expected.items():
+        actual_value = actual[argument]
+        if expected_value is None and actual_value is None:
+            continue
+        ok_ref, ref_reason, ref_items = _flatten_outputs(expected_value)
+        ok_out, out_reason, out_items = _flatten_outputs(actual_value)
+        if not ok_ref or not ok_out:
+            return Result.fail(
+                name, f"mutation:{argument}:{ref_reason or out_reason}"
+            )
+        if not ref_items and not out_items:
+            continue
+        result = _compare_output_items(
+            name, ref_items, out_items, metadata_only=metadata_only
+        )
+        if result is not None:
+            return Result.fail(name, f"mutation:{argument}:{result.reason}")
+        checked_tensor |= any(kind == "tensor" for kind, _ in ref_items)
+    if require_tensor and not checked_tensor:
+        return Result.skip(name, "mutation:no_written_tensor")
+    return None
+
+
+def _numeric_pass(name, *, metadata_only):
+    return Result.passed(
+        name,
+        evidence_kind=(
+            "jit_metadata_and_limited_semantics_only"
+            if metadata_only
+            else "jit_reference_value_comparison"
+        ),
+    )
+
+
+def _check_numeric_outputs(
+    name, expected_items, primary_out, ref_args, ref_kwargs, *, metadata_only
+):
+    ok, reason, actual_items = _flatten_outputs(primary_out)
+    if not ok:
+        return Result.fail(name, reason)
+    result = _compare_output_items(
+        name, expected_items, actual_items, metadata_only=metadata_only
+    )
+    if result is not None:
+        return result
+
+    if metadata_only:
+        result = _check_random_metadata_semantics(
+            name, ref_args, ref_kwargs, actual_items
+        )
+        if result is not None:
+            return result
+
+    return _numeric_pass(name, metadata_only=metadata_only)
+
+
+def _run_public_numeric_check(
+    name,
+    op_call,
+    schema,
+    compile_args,
+    compile_kwargs,
+    ref_op,
+    ref_args,
+    ref_kwargs,
+    compiler,
+    *,
+    metadata_only,
+):
+    # The public Dynamo/AOT callable rebuilds user outputs and applies
+    # functionalization's mutation results to the original arguments.
+    call_args, call_kwargs = clone_inputs((compile_args, compile_kwargs))
+    expected_args, expected_kwargs = clone_inputs((ref_args, ref_kwargs))
+
+    def compile_backend(gm, inputs):
+        return compiler._compile_fx(gm, list(inputs), return_type="buddy")
+
+    try:
+        torch.manual_seed(0)
+        try:
+            expected_out = ref_op(*expected_args, **expected_kwargs)
+        except (RuntimeError, IndexError, TypeError, ValueError) as error:
+            return Result.skip(
+                name, f"reference_eager:{type(error).__name__}:{error}"
+            )
+        void_result = not schema.returns and expected_out is None
+        if not void_result:
+            ok_ref, ref_msg, expected_items = _flatten_outputs(expected_out)
+            if not ok_ref:
+                return Result.skip(name, ref_msg)
+
+        torch.manual_seed(0)
+        graph_break_reasons = _reset_graph_break_reasons()
+        try:
+            with (
+                _backend_import_boundary(compiler),
+                _maybe_capture_dynamic_output_shape_ops(name),
+            ):
+                compiled = torch.compile(
+                    op_call, backend=compile_backend, fullgraph=True
+                )
+                actual_out = compiled(*call_args, **call_kwargs)
+        except Exception as error:
+            if _is_backend_failure(error):
+                return Result.fail(
+                    name, f"import_backend:{type(error).__name__}:{error}"
+                )
+            classified = _classify_import_exception(
+                traceback.format_exc(), name
+            )
+            if classified:
+                return Result.skip(name, f"dynamo_uncapturable:{classified}")
+            graph_breaks = _graph_break_count(graph_break_reasons)
+            if graph_breaks:
+                return Result.skip(
+                    name, f"dynamo_uncapturable:graph_break:{graph_breaks}"
+                )
+            if not compiler.imported_graphs:
+                return Result.skip(
+                    name,
+                    f"dynamo_uncapturable:import_exception:{type(error).__name__}:{error}",
+                )
+            return Result.fail(name, f"runtime:{type(error).__name__}:{error}")
+
+        if len(compiler.imported_graphs) != 1:
+            return Result.skip(
+                name,
+                f"dynamo_uncapturable:importer_graphs={len(compiler.imported_graphs)}",
+            )
+
+        if void_result:
+            if actual_out is not None:
+                return Result.fail(name, "output:expected_none")
+            output = _numeric_pass(name, metadata_only=metadata_only)
+            if _ASSERTION_SCHEMAS.get(name) == str(schema):
+                # A void assertion counts only if the already-compiled
+                # callable also rejects an actual zero input like eager ATen.
+                reference_zero = (
+                    torch.zeros_like(expected_args[0]),
+                    *expected_args[1:],
+                )
+                native_zero = (torch.zeros_like(call_args[0]), *call_args[1:])
+                try:
+                    ref_op(*reference_zero, **expected_kwargs)
+                except RuntimeError as error:
+                    expected_message = str(error)
+                else:
+                    return Result.fail(
+                        name, "runtime:reference_assertion_did_not_fail"
+                    )
+                try:
+                    compiled(*native_zero, **call_kwargs)
+                except RuntimeError as error:
+                    if str(error) != expected_message:
+                        return Result.fail(
+                            name, f"runtime:assertion_message:{error}"
+                        )
+                    if len(compiler.imported_graphs) != 1:
+                        return Result.fail(name, "runtime:assertion_recompiled")
+                    return output
+                return Result.fail(name, "runtime:assertion_did_not_fail")
+        else:
+            output = _check_numeric_outputs(
+                name,
+                expected_items,
+                actual_out,
+                ref_args,
+                ref_kwargs,
+                metadata_only=metadata_only,
+            )
+            if output.status != "pass":
+                return output
+
+        return (
+            _compare_written_arguments(
+                name,
+                _written_arguments(schema, expected_args, expected_kwargs),
+                _written_arguments(schema, call_args, call_kwargs),
+                metadata_only=metadata_only,
+                require_tensor=void_result,
+            )
+            or output
+        )
+    except Exception as error:
+        return Result.fail(name, f"numeric:{type(error).__name__}:{error}")
+
+
 def _run_numeric_check(
     name: str,
     compile_op: Any,
@@ -2337,12 +3033,27 @@ def _run_numeric_check(
     *,
     metadata_only: bool,
 ) -> Result:
-    torch.manual_seed(0)
-    graph_break_reasons = _reset_graph_break_reasons()
-
     def op_call(*inputs, **kw):
         return compile_op(*inputs, **kw)
 
+    if comparison_policy() == "strict" and (
+        compile_schema.is_mutable or name in _PUBLIC_AOT_NUMERIC_OPS
+    ):
+        return _run_public_numeric_check(
+            name,
+            op_call,
+            compile_schema,
+            compile_args,
+            compile_kwargs,
+            ref_op,
+            ref_args,
+            ref_kwargs,
+            dynamo_compiler,
+            metadata_only=metadata_only,
+        )
+
+    torch.manual_seed(0)
+    graph_break_reasons = _reset_graph_break_reasons()
     compiled_inputs_by_id: dict[int, list[Any]] = {}
     from buddy.compiler.frontend import DynamoCompiler as _DynamoCompiler
 
@@ -2420,36 +3131,13 @@ def _run_numeric_check(
                 )
             return Result.fail(name, f"runtime:{type(e).__name__}:{e}")
 
-        ok_out, out_msg, actual_items = _flatten_outputs(primary_out)
-        if not ok_out:
-            return Result.fail(name, out_msg)
-
-        result = _compare_output_items(
+        return _check_numeric_outputs(
             name,
             expected_items,
-            actual_items,
+            primary_out,
+            ref_args,
+            ref_kwargs,
             metadata_only=metadata_only,
-        )
-        if result is not None:
-            return result
-
-        if metadata_only:
-            semantic_result = _check_random_metadata_semantics(
-                name,
-                ref_args,
-                ref_kwargs,
-                actual_items,
-            )
-            if semantic_result is not None:
-                return semantic_result
-
-        return Result.passed(
-            name,
-            evidence_kind=(
-                "jit_metadata_and_limited_semantics_only"
-                if metadata_only
-                else "jit_reference_value_comparison"
-            ),
         )
     except Exception as e:
         return Result.fail(name, f"numeric:{type(e).__name__}:{e}")
@@ -2464,7 +3152,14 @@ def run_aten_coverage_numeric(
     templates: dict[str, Any],
 ) -> Result:
     op_name = entry.get("op") or name.split(".")[0]
-    if isinstance(op_name, str) and "backward" in op_name:
+    if (
+        isinstance(op_name, str)
+        and "backward" in op_name
+        and name not in _ADDITIONAL_BACKWARD_TEMPLATES
+        and not (
+            name in VERIFIED_CURATED_BACKWARD_OVERLOADS and name in templates
+        )
+    ):
         return Result.skip(name, "skip:backward")
 
     reason = get_numeric_skip_reason(entry.get("notes", ""))
@@ -2487,6 +3182,12 @@ def run_aten_coverage_numeric(
         return Result.skip(name, f"skip:runtime_not_implemented:{base_op}")
 
     schema = op._schema  # type: ignore[attr-defined]
+    if comparison_policy() == "strict":
+        scalar_result = _explicit_scalar_fx_result(
+            name, op, dynamo_compiler, mode="numeric"
+        )
+        if scalar_result is not None:
+            return scalar_result
     inputs = _get_inputs_for_op(name, schema, templates)
     if isinstance(inputs, Result):
         return inputs

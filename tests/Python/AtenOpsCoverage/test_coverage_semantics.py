@@ -68,6 +68,11 @@ def extract_runner():
         "_import_graphs_impl",
         "run_aten_op",
         "_compare_output_items",
+        "_compare_written_arguments",
+        "_is_out_tensor_arg",
+        "_run_public_numeric_check",
+        "_flatten_outputs",
+        "_written_arguments",
         "_run_metadata_scalar_semantic_check",
         "_scalar_value_equal",
     }
@@ -89,6 +94,7 @@ def extract_runner():
             "dataclass": dataclasses.dataclass,
             "RESULT_SCHEMA_VERSION": RESULT_SCHEMA_VERSION,
             "comparison_policy": comparison_policy,
+            "_explicit_scalar_fx_result": lambda *args, **kwargs: None,
             "traceback": traceback,
             "contextmanager": contextlib.contextmanager,
             "RestartAnalysis": type("RestartAnalysis", (RuntimeError,), {}),
@@ -140,6 +146,115 @@ class CoverageContractTests(unittest.TestCase):
     def compare(self, expected, actual, metadata_only=False):
         return self.runner._compare_output_items(
             "probe.default", expected, actual, metadata_only=metadata_only
+        )
+
+    def test_writeback_arguments_follow_schema_and_keyword_only_binding(self):
+        write = types.SimpleNamespace(is_write=True)
+        read = types.SimpleNamespace(is_write=False)
+        schema = types.SimpleNamespace(
+            name="aten::probe",
+            arguments=[
+                types.SimpleNamespace(
+                    name="self", kwarg_only=False, alias_info=write
+                ),
+                types.SimpleNamespace(
+                    name="other", kwarg_only=False, alias_info=read
+                ),
+                types.SimpleNamespace(
+                    name="out", kwarg_only=True, alias_info=write
+                ),
+            ],
+        )
+        self_value, other, out = Tensor([0]), Tensor([1]), Tensor([2])
+        self.assertEqual(
+            self.runner._written_arguments(
+                schema, (self_value, other), {"out": out}
+            ),
+            {"self": self_value, "out": out},
+        )
+
+    def test_schema_distinguishes_a_reference_output_from_an_out_buffer(self):
+        self.assertFalse(
+            self.runner._is_out_tensor_arg(
+                types.SimpleNamespace(name="output", is_out=False), "tensor"
+            )
+        )
+        self.assertTrue(
+            self.runner._is_out_tensor_arg(
+                types.SimpleNamespace(name="indices", is_out=True), "tensor"
+            )
+        )
+
+    def test_native_batch_norm_tracks_unannotated_running_stats(self):
+        names = ("input", "running_mean", "running_var")
+        schema = types.SimpleNamespace(
+            name="aten::native_batch_norm",
+            arguments=[
+                types.SimpleNamespace(
+                    name=name, kwarg_only=False, alias_info=None
+                )
+                for name in names
+            ],
+        )
+        values = (Tensor([0]), Tensor([1]), Tensor([2]))
+        self.assertEqual(
+            self.runner._written_arguments(schema, values, {}),
+            {"running_mean": values[1], "running_var": values[2]},
+        )
+
+    def test_kernel_results_do_not_mask_missing_or_wrong_input_writeback(self):
+        expected = {"out": [Tensor([3]), Tensor([5])]}
+        for actual in (
+            {"out": [Tensor([3]), Tensor([0])]},
+            {"out": [Tensor([3])]},
+        ):
+            with self.subTest(actual=actual):
+                result = self.runner._compare_written_arguments(
+                    "probe.out", expected, actual, metadata_only=False
+                )
+                self.assertEqual(result.status, "fail")
+                self.assertTrue(
+                    result.reason.startswith("mutation:out:output:")
+                )
+        result = self.runner._compare_written_arguments(
+            "probe.out",
+            expected,
+            {"out": [Tensor([3]), Tensor([5])]},
+            metadata_only=False,
+        )
+        self.assertIsNone(result)
+
+    def test_void_operator_requires_tensor_writeback_evidence(self):
+        result = self.runner._compare_written_arguments(
+            "probe.void",
+            {"out": []},
+            {"out": []},
+            metadata_only=False,
+            require_tensor=True,
+        )
+        self.assertEqual(result.status, "skip")
+        self.assertEqual(result.reason, "mutation:no_written_tensor")
+
+    def test_invalid_eager_fixture_does_not_count_as_jit_failure(self):
+        def invalid_reference(*args, **kwargs):
+            raise RuntimeError("invalid reference dimensions")
+
+        result = self.runner._run_public_numeric_check(
+            "probe.out",
+            None,
+            None,
+            (),
+            {},
+            invalid_reference,
+            (),
+            {},
+            None,
+            metadata_only=False,
+        )
+        self.assertEqual(result.status, "skip")
+        self.assertEqual(
+            result.reason,
+            "reference_eager:RuntimeError:invalid reference dimensions",
         )
 
     def test_extra_missing_and_empty_outputs_fail(self):

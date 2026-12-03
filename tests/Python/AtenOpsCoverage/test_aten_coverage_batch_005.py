@@ -50,35 +50,6 @@ def _template_max_pool2d_out():
     return args, {"out": out, "indices": indices}
 
 
-def _template_max_pool2d_backward():
-    x = torch.randn(1, 1, 4, 4, dtype=torch.float32)
-    kernel = [2, 2]
-    stride = [2, 2]
-    padding = [0, 0]
-    dilation = [1, 1]
-    ceil_mode = False
-    out, indices = torch.ops.aten.max_pool2d_with_indices(
-        x, kernel, stride, padding, dilation, ceil_mode
-    )
-    grad_out = torch.ones_like(out)
-    return [
-        grad_out,
-        x,
-        kernel,
-        stride,
-        padding,
-        dilation,
-        ceil_mode,
-        indices,
-    ], {}
-
-
-def _template_max_pool2d_backward_out():
-    args, _ = _template_max_pool2d_backward()
-    grad_input = torch.empty_like(args[1])
-    return args, {"grad_input": grad_input}
-
-
 def _template_max_pool3d():
     x = torch.randn(1, 1, 4, 4, 4, dtype=torch.float32)
     kernel = [2, 2, 2]
@@ -94,35 +65,6 @@ def _template_max_pool3d_out():
     out = torch.empty((1, 1, 2, 2, 2), dtype=torch.float32)
     indices = torch.empty((1, 1, 2, 2, 2), dtype=torch.int64)
     return args, {"out": out, "indices": indices}
-
-
-def _template_max_pool3d_backward():
-    x = torch.randn(1, 1, 4, 4, 4, dtype=torch.float32)
-    kernel = [2, 2, 2]
-    stride = [2, 2, 2]
-    padding = [0, 0, 0]
-    dilation = [1, 1, 1]
-    ceil_mode = False
-    out, indices = torch.ops.aten.max_pool3d_with_indices(
-        x, kernel, stride, padding, dilation, ceil_mode
-    )
-    grad_out = torch.ones_like(out)
-    return [
-        grad_out,
-        x,
-        kernel,
-        stride,
-        padding,
-        dilation,
-        ceil_mode,
-        indices,
-    ], {}
-
-
-def _template_max_pool3d_backward_out():
-    args, _ = _template_max_pool3d_backward()
-    grad_input = torch.empty_like(args[1])
-    return args, {"grad_input": grad_input}
 
 
 def _template_max_unpool2d():
@@ -202,8 +144,9 @@ def _template_meshgrid():
 
 
 def _template_meshgrid_indexing():
-    args, _ = _template_meshgrid()
-    return args, {"indexing": "ij"}
+    a = torch.tensor([1.0, 2.0])
+    b = torch.tensor([3.0, 4.0, 7.0])
+    return [[a, b]], {"indexing": "xy"}
 
 
 def _template_mm():
@@ -760,17 +703,9 @@ CUSTOM_TEMPLATES.update(
         "min.names_dim_min": _skip("named_tensor_torchscript"),
         "max_pool2d_with_indices.default": _template_max_pool2d,
         "max_pool2d_with_indices.out": _template_max_pool2d_out,
-        "max_pool2d_with_indices_backward.default": _template_max_pool2d_backward,
-        "max_pool2d_with_indices_backward.grad_input": _template_max_pool2d_backward_out,
         "max_pool3d_with_indices.default": _template_max_pool3d,
         "max_pool3d_with_indices.out": _template_max_pool3d_out,
         # Backward op: out of scope for this operator-coverage batch.
-        "max_pool3d_with_indices_backward.default": _skip(
-            "backward_not_supported"
-        ),
-        "max_pool3d_with_indices_backward.grad_input": _skip(
-            "backward_not_supported"
-        ),
         "max_unpool2d.default": _template_max_unpool2d,
         "max_unpool2d.out": _template_max_unpool2d_out,
         "max_unpool3d.default": _template_max_unpool3d,

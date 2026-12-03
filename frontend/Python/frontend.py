@@ -23,6 +23,7 @@
 # ===---------------------------------------------------------------------------
 
 import contextlib
+import copy
 import ctypes
 import ctypes.util
 import operator
@@ -37,8 +38,20 @@ import torch._dynamo as dynamo
 from buddy_mlir import runtime as rt
 from buddy_mlir.execution_engine import ExecutionEngine
 from torch._functorch.aot_autograd import aot_module_simplified
+from torch._subclasses.fake_tensor import FakeTensor, unset_fake_temporarily
 from torch.fx.experimental.proxy_tensor import make_fx
 
+from .amp_decompositions import (
+    amp_functional_graph,
+    amp_output_strides,
+    prepare_amp_graph,
+    restore_amp_output_strides,
+)
+from .bce_out import compile_bce_out_fx
+from .dynamic_tensor_results import (
+    prepare_dynamic_tensor_results,
+    restore_dynamic_tensor_results,
+)
 from .graph import DeviceType, Graph, NodeType, TensorDType
 from .graph.operation import *
 from .graph.source_meta import extract_source_meta
@@ -47,10 +60,15 @@ from .graph.transform import (
     maxpool2d_simplify,
     trace_insertion,
 )
+from .histogram_decompositions import prepare_histogram_assertions
+from .legacy_decompositions import _compute_linear_combination_accumulating_out
 from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
 from .ops.math import ops_registry as math_ops_registry
 from .ops.tosa import ops_registry as tosa_ops_registry
+from .optimizer_decompositions import prepare_optimizer_graph
+from .scalar_results import prepare_scalar_results, unbox_scalar_results
+from .torch_decompositions import default_decompositions
 from .trace.config import TraceConfig as _TraceConfig
 
 EXTERNAL_CALL_TRANSFORM_GROUPS = {
@@ -60,6 +78,211 @@ EXTERNAL_CALL_TRANSFORM_GROUPS = {
 EXTERNAL_CALL_GROUP_LIBS = {
     "rng": "libbuddy_external_rng",
 }
+
+
+def _ldexp_promoted_out(self, other, *, out):
+    """Match ATen's fallback when the output dtype differs from the input."""
+    power_base = (
+        2.0
+        if self.dtype == torch.float32
+        or not (self.is_floating_point() or self.is_complex())
+        else self.new_full((), 2.0)
+    )
+    power_dtype = torch.result_type(power_base, other)
+    if power_dtype.is_complex:
+        scale = torch.pow(power_base, other)
+    else:
+        work_dtype = (
+            torch.float32
+            if power_dtype in (torch.float16, torch.bfloat16)
+            else power_dtype
+        )
+        scale = torch.exp2(other.to(work_dtype)).to(power_dtype)
+    return torch.ops.aten.mul.out(self, scale, out=out)
+
+
+_QUANTILE_FUNCTIONS = {torch.quantile, torch.nanquantile}
+_QUANTILE_TENSOR_OVERLOADS = {
+    torch.ops.aten.quantile.default,
+    torch.ops.aten.quantile.out,
+    torch.ops.aten.nanquantile.default,
+    torch.ops.aten.nanquantile.out,
+}
+_ASSERT_NONZERO_MESSAGE = (
+    "Expected Tensor with single nonzero value, but got zero"
+)
+_QUANTILE_RANGE_MESSAGE = "quantile() q values must be in the range [0, 1]"
+
+
+def _fx_example_value(value):
+    if isinstance(value, torch.fx.Node):
+        return value.meta.get("example_value", value.meta.get("val"))
+    return value
+
+
+_PADDING_BACKWARD_LAYOUT_TARGETS = {
+    torch.ops.aten.reflection_pad2d_backward.default,
+    torch.ops.aten.reflection_pad3d_backward.default,
+    torch.ops.aten.replication_pad2d_backward.default,
+    torch.ops.aten.replication_pad3d_backward.default,
+}
+
+
+def _padding_output_memory_formats(gm):
+    """Recover padding formats from the source input, as ATen CPU does."""
+    from torch._prims_common import suggest_memory_format
+
+    output = next(iter(gm.graph.find_nodes(op="output")))
+    formats = []
+    for value in output.args[0]:
+        if value is None:
+            continue
+        memory_format = None
+        if (
+            isinstance(value, torch.fx.Node)
+            and value.target in _PADDING_BACKWARD_LAYOUT_TARGETS
+        ):
+            source = _fx_example_value(value.args[1])
+            if isinstance(source, torch.Tensor):
+                memory_format = suggest_memory_format(source)
+        formats.append(memory_format)
+    return formats
+
+
+def _quantile_q(node):
+    if (
+        node.op == "call_function"
+        and (
+            node.target in _QUANTILE_TENSOR_OVERLOADS
+            or node.target in _QUANTILE_FUNCTIONS
+        )
+    ) or (
+        node.op == "call_method"
+        and node.target in {"quantile", "nanquantile"}
+        and isinstance(_fx_example_value(node.args[0]), torch.Tensor)
+    ):
+        q = node.args[1] if len(node.args) > 1 else node.kwargs.get("q")
+        example = _fx_example_value(q)
+        if isinstance(example, torch.Tensor) and example.device.type == "cpu":
+            # The eager CPU kernel skips the data-dependent check when AOT
+            # traces with FakeTensors. An empty q is valid without a check.
+            if not any(
+                isinstance(dim, int) and dim == 0 for dim in example.shape
+            ):
+                return q
+    return None
+
+
+def _prepare_builtin_graph(gm):
+    """Keep out and assertion contracts across AOT functionalization."""
+    replacements = {}
+    assertions = set()
+    quantiles = set()
+    for node in gm.graph.nodes:
+        if _quantile_q(node) is not None:
+            quantiles.add(node.name)
+        if node.op != "call_function":
+            continue
+        if node.target is torch.ops.aten._assert_async.default:
+            # The .msg overload is preserved by AOT tracing.
+            assertions.add(node.name)
+        elif node.target is torch.ops.aten._compute_linear_combination.out:
+            replacements[node.name] = (
+                _compute_linear_combination_accumulating_out
+            )
+        elif node.target is torch.ops.aten.ldexp.out:
+            base = node.args[0] if node.args else node.kwargs.get("self")
+            base_dtype = getattr(_fx_example_value(base), "dtype", None)
+            out_dtype = getattr(
+                _fx_example_value(node.kwargs.get("out")), "dtype", None
+            )
+            if (
+                base_dtype is not None
+                and out_dtype is not None
+                and base_dtype != out_dtype
+            ):
+                replacements[node.name] = _ldexp_promoted_out
+
+    if not (replacements or assertions or quantiles):
+        return gm
+    graph = copy.deepcopy(gm.graph)
+    aten = torch.ops.aten
+    for node in list(graph.nodes):
+        if node.name in replacements:
+            node.target = replacements[node.name]
+        if node.name in assertions:
+            argument = node.args[0] if node.args else node.kwargs["self"]
+            node.target = aten._assert_async.msg
+            node.args = (argument, _ASSERT_NONZERO_MESSAGE)
+            node.kwargs = {}
+        if node.name in quantiles:
+            q = _quantile_q(node)
+            with graph.inserting_before(node):
+                lower = graph.call_function(aten.ge.Scalar, (q, 0))
+                upper = graph.call_function(aten.le.Scalar, (q, 1))
+                in_range = graph.call_function(
+                    aten.bitwise_and.Tensor, (lower, upper)
+                )
+                condition = graph.call_function(aten.all.default, (in_range,))
+                # The predicate can cross an AOT boundary after a preceding
+                # write. Compile that segment with a shape-only bool example.
+                condition.meta["example_value"] = _fx_example_value(
+                    q
+                ).new_empty((), dtype=torch.bool)
+                graph.call_function(
+                    aten._assert_async.msg, (condition, _QUANTILE_RANGE_MESSAGE)
+                )
+    return torch.fx.GraphModule(gm, graph)
+
+
+_PYTHON_INPLACE_OPERATORS = {
+    operator.iadd,
+    operator.iand,
+    operator.ifloordiv,
+    operator.ilshift,
+    operator.imatmul,
+    operator.imod,
+    operator.imul,
+    operator.ior,
+    operator.ipow,
+    operator.irshift,
+    operator.isub,
+    operator.itruediv,
+    operator.ixor,
+    operator.setitem,
+}
+
+
+def _split_at_runtime_assertions(gm):
+    """End the AOT call before a guard if preceding nodes can write inputs."""
+    groups = {}
+    partition = 0
+    pending_mutation = False
+    for node in gm.graph.nodes:
+        if node.op not in {"call_function", "call_method", "call_module"}:
+            continue
+        if node.target is torch.ops.aten._assert_async.msg and pending_mutation:
+            partition += 1
+            pending_mutation = False
+        schema = getattr(node.target, "_schema", None)
+        pending_mutation |= (
+            bool(schema and schema.is_mutable)
+            or node.target in _PYTHON_INPLACE_OPERATORS
+            or node.kwargs.get("out") is not None
+            or (
+                node.op == "call_method"
+                and node.target.endswith("_")
+                and not node.target.startswith("__")
+            )
+            or node.op == "call_module"
+        )
+        groups[node] = partition
+
+    if partition == 0:
+        return None
+    from torch.fx.passes.split_module import split_module
+
+    return split_module(gm, gm, groups.__getitem__, keep_original_order=True)
 
 
 def _is_unsupported_get_attr(gm_node) -> bool:
@@ -95,7 +318,7 @@ class DynamoCompiler:
             func_name: The function name to be used.
             primary_registry (dict, optional): The primary operations registry.
             aot_autograd_decomposition (Optional[dict], optional):
-            The ahead-of-time autograd decomposition dictionary.
+            Ahead-of-time decompositions overriding Buddy foreach defaults.
             verbose (bool): Controls whether to print additional information for
                 debugging purposes. The default value is False, indicating that
                 no extra debug information will be printed.
@@ -124,7 +347,9 @@ class DynamoCompiler:
         if primary_registry is None:
             primary_registry = {}
         self._func_name = func_name
-        self._aot_autograd_decomposition = aot_autograd_decomposition
+        self._aot_autograd_decomposition = default_decompositions(
+            aot_autograd_decomposition
+        )
         self._verbose = verbose
         self._verbose_path = (
             Path(verbose_path) if verbose_path is not None else None
@@ -143,6 +368,8 @@ class DynamoCompiler:
         self._ops_map = {
             "output": OutputOp,
             "placeholder": PlaceholderOp,
+            "_assert_async.default": RuntimeAssertOp,
+            "_assert_async.msg": RuntimeAssertOp,
             "arange.start": ArangeOp,
             "arange.default": ArangeOp,
             "unsqueeze.default": UnsqueezeOp,
@@ -191,6 +418,8 @@ class DynamoCompiler:
             "silu.default": SiluOp,
             "add.Tensor": AddOp,
             "addcmul.default": AddCMulOp,
+            "addcdiv.default": AddCDivOp,
+            "fma.default": FmaOp,
             "addmm.default": AddMMOp,
             "addbmm.default": AddbmmOp,
             "addbmm_.default": AddbmmOp,
@@ -226,6 +455,7 @@ class DynamoCompiler:
             "_low_memory_max_pool2d_with_offsets.default": MaxPool2dWithIndicesOp,
             "relu.default": ReluOp,
             "iota.default": IotaOp,
+            "range_logspace.default": RangeLogspaceOp,
             "sigmoid.default": SigmoidOp,
             "glu.default": GluOp,
             "glu.out": GluOp,
@@ -254,6 +484,10 @@ class DynamoCompiler:
             "bitwise_right_shift.Tensor": BitwiseRightShiftOp,
             "bitwise_right_shift.Tensor_Scalar": BitwiseRightShiftOp,
             "bitwise_right_shift.Scalar_Tensor": BitwiseRightShiftOp,
+            "__lshift__.Tensor": BitwiseLeftShiftOp,
+            "__lshift__.Scalar": BitwiseLeftShiftOp,
+            "__rshift__.Tensor": BitwiseRightShiftOp,
+            "__rshift__.Scalar": BitwiseRightShiftOp,
             "amin.default": AminOp,
             "min.default": AminOp,
             "min.unary_out": AminOp,
@@ -343,6 +577,8 @@ class DynamoCompiler:
             "scatter_.reduce": ScatterReduceOp,
             "scatter_.value_reduce": ScatterReduceOp,
             "scatter_reduce.two": ScatterReduceOp,
+            "scatter_reduce.two_out": ScatterReduceOp,
+            "scatter_reduce_.two": ScatterReduceOp,
             "index_reduce.default": ScatterReduceOp,
             "index_reduce.out": ScatterReduceOp,
             "index_reduce_.default": ScatterReduceOp,
@@ -354,7 +590,59 @@ class DynamoCompiler:
             "_native_batch_norm_legit.no_stats": NativeBatchNormLegitNoStatsOp,
             "_native_batch_norm_legit_no_training.default": NativeBatchNormLegitNoTrainingOp,
             "native_dropout.default": NativeDropoutOp,
+            "_philox_uniform.Tensor": PhiloxUniformTensorOp,
+            "_philox_uniform.Tensor_out": PhiloxUniformTensorOp,
+            "_philox_uniform_.Tensor": PhiloxUniformTensorOp,
+            "_philox_uniform.default": PhiloxUniformTensorOp,
+            "_philox_uniform.out": PhiloxUniformTensorOp,
+            "_philox_uniform_.default": PhiloxUniformTensorOp,
+            "_philox_normal.default": PhiloxUniformTensorOp,
+            "_philox_normal.out": PhiloxUniformTensorOp,
+            "_philox_normal_.default": PhiloxUniformTensorOp,
+            "_philox_randint.default": PhiloxUniformTensorOp,
+            "_philox_randint.out": PhiloxUniformTensorOp,
+            "_philox_randint_.default": PhiloxUniformTensorOp,
+            "_philox_key_split.default": PhiloxKeyOp,
+            "_philox_key_fold_in.default": PhiloxKeyOp,
+            "_philox_key_fold_in.Tensor": PhiloxKeyOp,
+            "hash_tensor.default": HashTensorOp,
+            "hash_tensor.out": HashTensorOp,
             "upsample_bilinear2d.vec": UpsampleBilinear2dVecOp,
+            "_upsample_bilinear2d_aa.default": UpsampleAntialias2dOp,
+            "upsample_linear1d_backward.default": UpsampleInterpolatedBackwardOp,
+            "upsample_linear1d_backward.grad_input": UpsampleInterpolatedBackwardOp,
+            "upsample_bilinear2d_backward.default": UpsampleInterpolatedBackwardOp,
+            "upsample_bilinear2d_backward.grad_input": UpsampleInterpolatedBackwardOp,
+            "upsample_trilinear3d_backward.default": UpsampleInterpolatedBackwardOp,
+            "upsample_trilinear3d_backward.grad_input": UpsampleInterpolatedBackwardOp,
+            "upsample_bicubic2d_backward.default": UpsampleInterpolatedBackwardOp,
+            "upsample_bicubic2d_backward.grad_input": UpsampleInterpolatedBackwardOp,
+            "upsample_nearest1d_backward.default": UpsampleNearestBackwardOp,
+            "upsample_nearest1d_backward.grad_input": UpsampleNearestBackwardOp,
+            "upsample_nearest2d_backward.default": UpsampleNearestBackwardOp,
+            "upsample_nearest2d_backward.grad_input": UpsampleNearestBackwardOp,
+            "upsample_nearest3d_backward.default": UpsampleNearestBackwardOp,
+            "upsample_nearest3d_backward.grad_input": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact1d_backward.default": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact1d_backward.grad_input": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact2d_backward.default": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact2d_backward.grad_input": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact3d_backward.default": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact3d_backward.grad_input": UpsampleNearestBackwardOp,
+            "_upsample_bilinear2d_aa_backward.default": UpsampleAntialias2dBackwardOp,
+            "_upsample_bilinear2d_aa_backward.grad_input": UpsampleAntialias2dBackwardOp,
+            "_upsample_bicubic2d_aa_backward.default": UpsampleAntialias2dBackwardOp,
+            "_upsample_bicubic2d_aa_backward.grad_input": UpsampleAntialias2dBackwardOp,
+            "_upsample_lanczos2d_aa_backward.default": UpsampleAntialias2dBackwardOp,
+            "_upsample_lanczos2d_aa_backward.grad_input": UpsampleAntialias2dBackwardOp,
+            "_upsample_bilinear2d_aa.vec": UpsampleAntialias2dOp,
+            "_upsample_bilinear2d_aa.out": UpsampleAntialias2dOp,
+            "_upsample_bicubic2d_aa.default": UpsampleAntialias2dOp,
+            "_upsample_bicubic2d_aa.vec": UpsampleAntialias2dOp,
+            "_upsample_bicubic2d_aa.out": UpsampleAntialias2dOp,
+            "_upsample_lanczos2d_aa.default": UpsampleAntialias2dOp,
+            "_upsample_lanczos2d_aa.vec": UpsampleAntialias2dOp,
+            "_upsample_lanczos2d_aa.out": UpsampleAntialias2dOp,
             "upsample_nearest2d.vec": UpsampleNearest2dVecOp,
             "upsample_trilinear3d.default": UpsampleTrilinear3dOp,
             "grid_sampler_2d.default": GridSampler2dOp,
@@ -381,6 +669,7 @@ class DynamoCompiler:
             "exp2.default": Exp2Op,
             "zeros.default": ZerosOp,
             "new_zeros.default": ZerosOp,
+            "zero.default": ZerosLikeOp,
             "zeros_like.default": ZerosLikeOp,
             "ones_like.default": OnesLikeOp,
             "full_like.default": FullLikeOp,
@@ -410,6 +699,8 @@ class DynamoCompiler:
             "index_select.default": IndexSelectOp,
             "scatter_add.default": ScatterAddOp,
             "arange.start_step": ArangeStartStepOp,
+            "range.default": RangeOp,
+            "range.step": RangeOp,
             "min.dim": MinDimOp,
             "min.dim_min": MinDimOp,
             "argmin.default": ArgMinOp,
@@ -432,14 +723,19 @@ class DynamoCompiler:
             # Batched matrix operations
             "baddbmm.default": BaddbmmOp,
             # Special math functions
+            "ldexp.Tensor": LdexpOp,
+            "ldexp.out": LdexpOp,
+            "ldexp_.default": LdexpOp,
             "lgamma.default": LgammaOp,
             "digamma.default": DigammaOp,
             "logcumsumexp.default": LogCumsumExpOp,
+            "_logcumsumexp.default": LogCumsumExpOp,
             "logcumsumexp.out": LogCumsumExpOp,
             "logcumsumexp.dimname": LogCumsumExpOp,
             "logcumsumexp.dimname_out": LogCumsumExpOp,
             "frexp.Tensor": FrexpOp,
             "frexp.Tensor_out": FrexpOp,
+            "histogram_linspace.default": HistogramLinspaceOp,
             "histc.default": HistcOp,
             "histc.out": HistcOp,
             "igamma.default": IgammaOp,
@@ -495,12 +791,28 @@ class DynamoCompiler:
             "special_spherical_bessel_j0.out": SpecialSphericalBesselJ0Op,
             "special_shifted_chebyshev_polynomial_t.default": SpecialShiftedChebyshevPolynomialTOp,
             "special_shifted_chebyshev_polynomial_t.out": SpecialShiftedChebyshevPolynomialTOp,
+            "special_shifted_chebyshev_polynomial_t.n_scalar": SpecialShiftedChebyshevPolynomialTOp,
+            "special_shifted_chebyshev_polynomial_t.n_scalar_out": SpecialShiftedChebyshevPolynomialTOp,
+            "special_shifted_chebyshev_polynomial_t.x_scalar": SpecialShiftedChebyshevPolynomialTOp,
+            "special_shifted_chebyshev_polynomial_t.x_scalar_out": SpecialShiftedChebyshevPolynomialTOp,
             "special_shifted_chebyshev_polynomial_u.default": SpecialShiftedChebyshevPolynomialUOp,
             "special_shifted_chebyshev_polynomial_u.out": SpecialShiftedChebyshevPolynomialUOp,
+            "special_shifted_chebyshev_polynomial_u.n_scalar": SpecialShiftedChebyshevPolynomialUOp,
+            "special_shifted_chebyshev_polynomial_u.n_scalar_out": SpecialShiftedChebyshevPolynomialUOp,
+            "special_shifted_chebyshev_polynomial_u.x_scalar": SpecialShiftedChebyshevPolynomialUOp,
+            "special_shifted_chebyshev_polynomial_u.x_scalar_out": SpecialShiftedChebyshevPolynomialUOp,
             "special_shifted_chebyshev_polynomial_v.default": SpecialShiftedChebyshevPolynomialVOp,
             "special_shifted_chebyshev_polynomial_v.out": SpecialShiftedChebyshevPolynomialVOp,
+            "special_shifted_chebyshev_polynomial_v.n_scalar": SpecialShiftedChebyshevPolynomialVOp,
+            "special_shifted_chebyshev_polynomial_v.n_scalar_out": SpecialShiftedChebyshevPolynomialVOp,
+            "special_shifted_chebyshev_polynomial_v.x_scalar": SpecialShiftedChebyshevPolynomialVOp,
+            "special_shifted_chebyshev_polynomial_v.x_scalar_out": SpecialShiftedChebyshevPolynomialVOp,
             "special_shifted_chebyshev_polynomial_w.default": SpecialShiftedChebyshevPolynomialWOp,
             "special_shifted_chebyshev_polynomial_w.out": SpecialShiftedChebyshevPolynomialWOp,
+            "special_shifted_chebyshev_polynomial_w.n_scalar": SpecialShiftedChebyshevPolynomialWOp,
+            "special_shifted_chebyshev_polynomial_w.n_scalar_out": SpecialShiftedChebyshevPolynomialWOp,
+            "special_shifted_chebyshev_polynomial_w.x_scalar": SpecialShiftedChebyshevPolynomialWOp,
+            "special_shifted_chebyshev_polynomial_w.x_scalar_out": SpecialShiftedChebyshevPolynomialWOp,
             "special_modified_bessel_k0.default": SpecialModifiedBesselK0Op,
             "special_modified_bessel_k0.out": SpecialModifiedBesselK0Op,
             "special_modified_bessel_k1.default": SpecialModifiedBesselK1Op,
@@ -511,22 +823,58 @@ class DynamoCompiler:
             "special_scaled_modified_bessel_k1.out": SpecialScaledModifiedBesselK1Op,
             "special_zeta.default": SpecialZetaOp,
             "special_zeta.out": SpecialZetaOp,
+            "special_zeta.self_scalar": SpecialZetaOp,
+            "special_zeta.other_scalar": SpecialZetaOp,
+            "special_zeta.self_scalar_out": SpecialZetaOp,
+            "special_zeta.other_scalar_out": SpecialZetaOp,
             "special_legendre_polynomial_p.default": SpecialLegendrePolynomialPOp,
             "special_legendre_polynomial_p.out": SpecialLegendrePolynomialPOp,
+            "special_legendre_polynomial_p.n_scalar": SpecialLegendrePolynomialPOp,
+            "special_legendre_polynomial_p.n_scalar_out": SpecialLegendrePolynomialPOp,
+            "special_legendre_polynomial_p.x_scalar": SpecialLegendrePolynomialPOp,
+            "special_legendre_polynomial_p.x_scalar_out": SpecialLegendrePolynomialPOp,
             "special_chebyshev_polynomial_t.default": SpecialChebyshevPolynomialTOp,
             "special_chebyshev_polynomial_t.out": SpecialChebyshevPolynomialTOp,
+            "special_chebyshev_polynomial_t.n_scalar": SpecialChebyshevPolynomialTOp,
+            "special_chebyshev_polynomial_t.n_scalar_out": SpecialChebyshevPolynomialTOp,
+            "special_chebyshev_polynomial_t.x_scalar": SpecialChebyshevPolynomialTOp,
+            "special_chebyshev_polynomial_t.x_scalar_out": SpecialChebyshevPolynomialTOp,
             "special_chebyshev_polynomial_u.default": SpecialChebyshevPolynomialUOp,
             "special_chebyshev_polynomial_u.out": SpecialChebyshevPolynomialUOp,
+            "special_chebyshev_polynomial_u.n_scalar": SpecialChebyshevPolynomialUOp,
+            "special_chebyshev_polynomial_u.n_scalar_out": SpecialChebyshevPolynomialUOp,
+            "special_chebyshev_polynomial_u.x_scalar": SpecialChebyshevPolynomialUOp,
+            "special_chebyshev_polynomial_u.x_scalar_out": SpecialChebyshevPolynomialUOp,
             "special_chebyshev_polynomial_v.default": SpecialChebyshevPolynomialVOp,
             "special_chebyshev_polynomial_v.out": SpecialChebyshevPolynomialVOp,
+            "special_chebyshev_polynomial_v.n_scalar": SpecialChebyshevPolynomialVOp,
+            "special_chebyshev_polynomial_v.n_scalar_out": SpecialChebyshevPolynomialVOp,
+            "special_chebyshev_polynomial_v.x_scalar": SpecialChebyshevPolynomialVOp,
+            "special_chebyshev_polynomial_v.x_scalar_out": SpecialChebyshevPolynomialVOp,
             "special_chebyshev_polynomial_w.default": SpecialChebyshevPolynomialWOp,
             "special_chebyshev_polynomial_w.out": SpecialChebyshevPolynomialWOp,
+            "special_chebyshev_polynomial_w.n_scalar": SpecialChebyshevPolynomialWOp,
+            "special_chebyshev_polynomial_w.n_scalar_out": SpecialChebyshevPolynomialWOp,
+            "special_chebyshev_polynomial_w.x_scalar": SpecialChebyshevPolynomialWOp,
+            "special_chebyshev_polynomial_w.x_scalar_out": SpecialChebyshevPolynomialWOp,
             "special_hermite_polynomial_h.default": SpecialHermitePolynomialHOp,
             "special_hermite_polynomial_h.out": SpecialHermitePolynomialHOp,
+            "special_hermite_polynomial_h.n_scalar": SpecialHermitePolynomialHOp,
+            "special_hermite_polynomial_h.n_scalar_out": SpecialHermitePolynomialHOp,
+            "special_hermite_polynomial_h.x_scalar": SpecialHermitePolynomialHOp,
+            "special_hermite_polynomial_h.x_scalar_out": SpecialHermitePolynomialHOp,
             "special_hermite_polynomial_he.default": SpecialHermitePolynomialHeOp,
             "special_hermite_polynomial_he.out": SpecialHermitePolynomialHeOp,
+            "special_hermite_polynomial_he.n_scalar": SpecialHermitePolynomialHeOp,
+            "special_hermite_polynomial_he.n_scalar_out": SpecialHermitePolynomialHeOp,
+            "special_hermite_polynomial_he.x_scalar": SpecialHermitePolynomialHeOp,
+            "special_hermite_polynomial_he.x_scalar_out": SpecialHermitePolynomialHeOp,
             "special_laguerre_polynomial_l.default": SpecialLaguerrePolynomialLOp,
             "special_laguerre_polynomial_l.out": SpecialLaguerrePolynomialLOp,
+            "special_laguerre_polynomial_l.n_scalar": SpecialLaguerrePolynomialLOp,
+            "special_laguerre_polynomial_l.n_scalar_out": SpecialLaguerrePolynomialLOp,
+            "special_laguerre_polynomial_l.x_scalar": SpecialLaguerrePolynomialLOp,
+            "special_laguerre_polynomial_l.x_scalar_out": SpecialLaguerrePolynomialLOp,
             "special_airy_ai.default": SpecialAiryAiOp,
             "special_airy_ai.out": SpecialAiryAiOp,
             "special_bessel_j0.default": SpecialBesselJ0Op,
@@ -577,6 +925,7 @@ class DynamoCompiler:
             "diagonal_scatter.default": DiagonalScatterOp,
             "diagonal_scatter.out": DiagonalScatterOp,
             "alias.default": AliasOp,
+            "detach.default": AliasOp,
             "empty.memory_format": EmptyOp,
             "rand.default": RandOp,
             "rand_like.default": RandLikeOp,
@@ -617,6 +966,7 @@ class DynamoCompiler:
             "select_scatter.out": SelectScatterOp,
             "split_with_sizes.default": SplitWithSizesOp,
             "max.dim": MaxDimOp,
+            "argwhere.default": NonzeroOp,
             "nonzero.default": NonzeroOp,
             "masked_select.default": MaskedSelectOp,
             "masked_select.out": MaskedSelectOp,
@@ -633,10 +983,23 @@ class DynamoCompiler:
             "norm.ScalarOpt_dim": NormScalarOptDimOp,
             # Backward operations (Gradient Computation)
             "_adaptive_avg_pool2d_backward.default": AdaptiveAvgPool2dBackwardOp,
+            "_adaptive_avg_pool2d_backward.out": AdaptiveAvgPool2dBackwardOp,
+            "_adaptive_avg_pool3d_backward.default": AdaptiveAvgPool3dBackwardOp,
             "avg_pool2d_backward.default": AvgPool2dBackwardOp,
             "convolution_backward.default": ConvolutionBackwardOp,
             "embedding_dense_backward.default": EmbeddingDenseBackwardOp,
-            "max_pool2d_with_indices_backward.default": MaxPool2dWithIndicesBackwardOp,
+            "adaptive_max_pool2d_backward.default": IndexedMaxPoolBackwardOp,
+            "adaptive_max_pool2d_backward.grad_input": IndexedMaxPoolBackwardOp,
+            "adaptive_max_pool3d_backward.default": IndexedMaxPoolBackwardOp,
+            "adaptive_max_pool3d_backward.grad_input": IndexedMaxPoolBackwardOp,
+            "fractional_max_pool2d_backward.default": IndexedMaxPoolBackwardOp,
+            "fractional_max_pool2d_backward.grad_input": IndexedMaxPoolBackwardOp,
+            "fractional_max_pool3d_backward.default": IndexedMaxPoolBackwardOp,
+            "fractional_max_pool3d_backward.grad_input": IndexedMaxPoolBackwardOp,
+            "max_pool2d_with_indices_backward.default": IndexedMaxPoolBackwardOp,
+            "max_pool2d_with_indices_backward.grad_input": IndexedMaxPoolBackwardOp,
+            "max_pool3d_with_indices_backward.default": IndexedMaxPoolBackwardOp,
+            "max_pool3d_with_indices_backward.grad_input": IndexedMaxPoolBackwardOp,
             "native_group_norm_backward.default": NativeGroupNormBackwardOp,
             "native_layer_norm_backward.default": NativeLayerNormBackwardOp,
             # Bitwise scalar operations
@@ -655,6 +1018,18 @@ class DynamoCompiler:
             "bitwise_right_shift_.Tensor": BitwiseRightShiftOp,
             "bitwise_right_shift_.Tensor_Scalar": BitwiseRightShiftOp,
             # Padding operations
+            "reflection_pad1d_backward.default": PaddingBackwardOp,
+            "reflection_pad1d_backward.grad_input": PaddingBackwardOp,
+            "reflection_pad2d_backward.default": PaddingBackwardOp,
+            "reflection_pad2d_backward.grad_input": PaddingBackwardOp,
+            "reflection_pad3d_backward.default": PaddingBackwardOp,
+            "reflection_pad3d_backward.grad_input": PaddingBackwardOp,
+            "replication_pad1d_backward.default": PaddingBackwardOp,
+            "replication_pad1d_backward.grad_input": PaddingBackwardOp,
+            "replication_pad2d_backward.default": PaddingBackwardOp,
+            "replication_pad2d_backward.grad_input": PaddingBackwardOp,
+            "replication_pad3d_backward.default": PaddingBackwardOp,
+            "replication_pad3d_backward.grad_input": PaddingBackwardOp,
             "reflection_pad1d.default": ReflectionPad1dOp,
             "reflection_pad2d.default": ReflectionPad2dOp,
             "reflection_pad3d.default": ReflectionPad3dOp,
@@ -668,6 +1043,10 @@ class DynamoCompiler:
             "_embedding_bag_forward_only.default": EmbeddingBagOp,
             "_cdist_forward.default": CdistForwardOp,
             "_pdist_forward.default": PdistForwardOp,
+            "_pdist_backward.default": PdistBackwardOp,
+            "_pdist_backward.out": PdistBackwardOp,
+            "_cdist_backward.default": CdistBackwardOp,
+            "_cdist_backward.out": CdistBackwardOp,
             "_fft_r2c.default": FftR2cOp,
             "_fft_r2c.out": FftR2cOp,
             "_fft_c2c.default": FftC2cOp,
@@ -702,10 +1081,20 @@ class DynamoCompiler:
         match dtype:
             case "torch.int64":
                 return TensorDType.Int64
+            case "torch.uint16":
+                return TensorDType.UInt16
+            case "torch.uint32":
+                return TensorDType.UInt32
+            case "torch.uint64":
+                return TensorDType.UInt64
             case "torch.int32":
                 return TensorDType.Int32
             case "torch.int8":
                 return TensorDType.Int8
+            case "torch.uint8":
+                return TensorDType.UInt8
+            case "torch.int16":
+                return TensorDType.Int16
             case "torch.float16":
                 return TensorDType.Float16
             case "torch.bfloat16":
@@ -922,6 +1311,40 @@ class DynamoCompiler:
             return for torchdynamo's call.
         """
 
+        bce_out = compile_bce_out_fx(self, gm, inputs, return_type)
+        if bce_out is not None:
+            return bce_out
+        prepared = prepare_histogram_assertions(
+            _prepare_builtin_graph(gm), self._aot_autograd_decomposition
+        )
+        dynamic_results = prepare_dynamic_tensor_results(prepared, inputs)
+        if dynamic_results is not None:
+            dynamic_graph, scalar_slots, index_slots = dynamic_results
+            compiled = self._compile_prepared_fx(
+                dynamic_graph, inputs, return_type, already_functional=True
+            )
+            if return_type == "eager":
+                return gm.forward
+            return restore_dynamic_tensor_results(
+                compiled, scalar_slots, index_slots
+            )
+        prepared, scalar_slots = prepare_scalar_results(prepared)
+        compiled = self._compile_prepared_fx(prepared, inputs, return_type)
+        return unbox_scalar_results(compiled, scalar_slots)
+
+    def _compile_prepared_fx(
+        self, gm, inputs, return_type, *, already_functional=False
+    ):
+        if return_type == "buddy" and not already_functional:
+            partitioned = _split_at_runtime_assertions(gm)
+            if partitioned is not None:
+                self._compile_assertion_partitions(partitioned)
+                return partitioned.forward
+
+        gm = prepare_amp_graph(gm, self._aot_autograd_decomposition)
+        gm = prepare_optimizer_graph(gm, self._aot_autograd_decomposition)
+        restore_amp_layout = amp_functional_graph(gm)
+
         # params = {
         #     # **dict(gm.named_parameters(remove_duplicate=False)),
         #     **dict(gm.named_buffers(remove_duplicate=False)),
@@ -1017,9 +1440,24 @@ class DynamoCompiler:
                         if (
                             schema is not None
                             and len(getattr(schema, "returns", ())) == 0
+                            and self._ops_map.get(gm_node.target.__name__)
+                            is not RuntimeAssertOp
                         ):
                             continue
-                    if gm_node.op == "placeholder":
+                    if (
+                        self._ops_map.get(
+                            getattr(gm_node.target, "__name__", "")
+                        )
+                        is RuntimeAssertOp
+                    ):
+                        buddy_node = self._create_node(
+                            gm_node.target.__name__,
+                            gm_node.name,
+                            gm_node.args,
+                            node_users,
+                            node_kwargs=gm_node.kwargs,
+                        )
+                    elif gm_node.op == "placeholder":
                         node_dtype = self._torch_dtype_translate(
                             str(gm_node.meta["tensor_meta"].dtype)
                         )
@@ -1051,42 +1489,43 @@ class DynamoCompiler:
                         )
                     elif gm_node.op == "get_attr":
                         if "_tensor_constant" in gm_node.name:
-                            import re
-
-                            stack_trace = gm_node.meta.get("stack_trace") or ""
-                            match = re.search(
-                                r"torch\.tensor\(([-+]?\d+(\.\d+)?), dtype=[a-zA-Z]+\)",
-                                stack_trace,
-                            )
+                            val = _gm
+                            for atom in str(gm_node.target).split("."):
+                                val = getattr(val, atom)
                             value = None
-                            if match:
-                                value = float(match.group(1))
-                            val = gm_node.meta.get("val")
-                            if value is None:
-                                if isinstance(val, torch.Tensor):
-                                    if val.numel() == 1:
-                                        value = val.item()
-                                    else:
-                                        # Dense folded tensor constants appear
-                                        # in LLM masks/positions. Preserve the
-                                        # payload so TTIR lowering can emit a
-                                        # real tensor constant instead of a
-                                        # scalar-only placeholder.
-                                        t = val.detach().cpu().contiguous()
-                                        try:
-                                            if t.dtype == torch.bfloat16:
-                                                value = t.float().numpy()
-                                            else:
-                                                value = t.numpy()
-                                        except (TypeError, RuntimeError):
-                                            if t.dtype == torch.bfloat16:
-                                                value = np.asarray(
-                                                    t.tolist(), dtype=np.float32
-                                                )
-                                            else:
-                                                value = np.asarray(t.tolist())
-                                elif isinstance(val, (int, float)):
-                                    value = val
+                            if isinstance(val, FakeTensor):
+                                raise NotImplementedError(
+                                    "Tensor constant has no real payload"
+                                )
+                            with unset_fake_temporarily():
+                                if value is None:
+                                    if isinstance(val, torch.Tensor):
+                                        if val.numel() == 1:
+                                            value = val.item()
+                                        else:
+                                            # Dense folded tensor constants appear
+                                            # in LLM masks/positions. Preserve the
+                                            # payload so TTIR lowering can emit a
+                                            # real tensor constant instead of a
+                                            # scalar-only placeholder.
+                                            t = val.detach().cpu().contiguous()
+                                            try:
+                                                if t.dtype == torch.bfloat16:
+                                                    value = t.float().numpy()
+                                                else:
+                                                    value = t.numpy()
+                                            except (TypeError, RuntimeError):
+                                                if t.dtype == torch.bfloat16:
+                                                    value = np.asarray(
+                                                        t.tolist(),
+                                                        dtype=np.float32,
+                                                    )
+                                                else:
+                                                    value = np.asarray(
+                                                        t.tolist()
+                                                    )
+                                    elif isinstance(val, (int, float)):
+                                        value = val
                             if value is None:
                                 raise NotImplementedError(
                                     "Unsupported _tensor_constant format"
@@ -1133,11 +1572,18 @@ class DynamoCompiler:
                                     self._torch_dtype_translate(
                                         str(val_item.dtype)
                                     )
+                                    if val_item is not None
+                                    else None
                                     for val_item in val
                                 ]
                             )
                             node_shape = tuple(
-                                [val_item.shape for val_item in val]
+                                [
+                                    val_item.shape
+                                    if val_item is not None
+                                    else None
+                                    for val_item in val
+                                ]
                             )
                         else:
                             raise RuntimeError("Zero returns is not supported.")
@@ -1186,10 +1632,52 @@ class DynamoCompiler:
                 return _gm.forward
             if return_type == "buddy":
                 exec_list = self._dynamo_run_for_graph(graph)
+                amp_layouts = (
+                    amp_output_strides(_gm) if restore_amp_layout else ()
+                )
+                philox_layouts = (
+                    amp_output_strides(
+                        _gm,
+                        operation_names={
+                            "_philox_uniform.Tensor",
+                            "_philox_uniform.default",
+                            "_philox_normal.default",
+                            "_philox_randint.default",
+                            "_philox_key_split.default",
+                            "_philox_key_fold_in.default",
+                            "_philox_key_fold_in.Tensor",
+                        },
+                    )
+                    if any(
+                        isinstance(node, (PhiloxUniformTensorOp, PhiloxKeyOp))
+                        for node in graph.body
+                    )
+                    else ()
+                )
+                # The padding FakeTensor output can report contiguous
+                # strides even though the CPU result follows its source input.
+                formats = (
+                    _padding_output_memory_formats(_gm)
+                    if any(
+                        isinstance(node, PaddingBackwardOp)
+                        for node in graph.body
+                    )
+                    else ()
+                )
 
                 def _exec(*args):
-                    outs = exec_list(*args)
-                    if len(outs) == 1:
+                    outs = restore_amp_output_strides(
+                        exec_list(*args), amp_layouts
+                    )
+                    outs = restore_amp_output_strides(outs, philox_layouts)
+                    for index, (out, memory_format) in enumerate(
+                        zip(outs, formats)
+                    ):
+                        if memory_format is not None:
+                            outs[index] = out.contiguous(
+                                memory_format=memory_format
+                            )
+                    if len(outs) == 1 and not already_functional:
                         return outs[0]
                     return tuple(outs)
 
@@ -1198,6 +1686,8 @@ class DynamoCompiler:
                 f"Unsupported return_type={return_type!r}; expected 'eager' or 'buddy'."
             )
 
+        if already_functional:
+            return _compiler(gm, inputs)
         return aot_module_simplified(
             gm,
             inputs,
@@ -1220,6 +1710,32 @@ class DynamoCompiler:
             return for torchdynamo's call.
         """
         return self._compile_fx(gm, inputs)
+
+    def compile_scalar_fx(self, graph_module: torch.fx.GraphModule):
+        """Compile a typed FX graph containing live ATen Scalar computations."""
+        from .scalar_runtime import compile_scalar_fx
+
+        return compile_scalar_fx(self, graph_module)
+
+    def _compile_assertion_partitions(self, gm):
+        for call in gm.graph.find_nodes(op="call_module"):
+            partition = gm.get_submodule(call.target)
+            examples = [
+                _fx_example_value(node)
+                for node in partition.graph.find_nodes(op="placeholder")
+            ]
+            output = next(iter(partition.graph.find_nodes(op="output")))
+            single = isinstance(output.args[0], torch.fx.Node)
+            if single:
+                output.args = ((output.args[0],),)
+                partition.recompile()
+            compiled = self._compile_prepared_fx(partition, examples, "buddy")
+
+            def run_partition(*args, compiled=compiled, single=single):
+                result = compiled(*args)
+                return result[0] if single else tuple(result)
+
+            partition.forward = run_partition
 
     def importer(self, model, *args, **kwargs) -> list[Graph]:
         """
@@ -1372,7 +1888,7 @@ class DynamoCompiler:
 
             return os.path.join(lib_base_path, "libomp" + lib_extension)
 
-        graph.compile()
+        graph.compile(return_runtime_errors=True)
 
         # Collect dependency libraries.
         lib_extension = get_lib_extension()
@@ -1430,33 +1946,13 @@ class DynamoCompiler:
                 output tensors.
             """
 
-            def _bf16_tensor_to_numpy_uint16(
-                tensor: torch.Tensor,
-            ) -> np.ndarray:
-                """
-                Convert a CPU bfloat16 tensor to a NumPy uint16 array containing
-                raw BF16 bit patterns (to avoid torch.bfloat16 -> numpy errors).
-                """
-                if tensor.device.type != "cpu":
-                    tensor = tensor.cpu()
-                # BF16 stores the top 16 bits of float32. Casting BF16->F32 is exact.
-                f32 = tensor.to(dtype=torch.float32).contiguous().numpy()
-                u32 = f32.view(np.uint32)
-                return (u32 >> 16).astype(np.uint16, copy=False)
-
-            def _bf16_uint16_numpy_to_f32(npy: np.ndarray) -> np.ndarray:
-                """
-                Convert a NumPy uint16 array (BF16 bit patterns) to float32 NumPy.
-                """
-                u32 = np.asarray(npy, dtype=np.uint32) << 16
-                return u32.view(np.float32)
-
             def _tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
                 if tensor.device.type != "cpu":
                     tensor = tensor.cpu()
                 tensor = tensor.contiguous()
                 if tensor.dtype == torch.bfloat16:
-                    return _bf16_tensor_to_numpy_uint16(tensor)
+                    # NumPy transports the raw BF16 storage as unsigned i16.
+                    tensor = tensor.view(torch.uint16)
                 return tensor.numpy()
 
             input_arrays = []
@@ -1476,16 +1972,33 @@ class DynamoCompiler:
 
             ee.invoke(graph._func_name, output_slot, *input_slots)
 
+            result_count = len(graph._output_memref)
+            if graph._runtime_assertion_messages:
+                result_count -= 1
+                status_desc = getattr(output_struct, str(result_count))
+                diagnostic = np.asarray(
+                    rt.ranked_memref_to_numpy(ctypes.pointer(status_desc))
+                ).reshape(-1)
+                status = int(diagnostic[0])
+                if status:
+                    message = graph._runtime_assertion_messages[status - 1]
+                    if callable(message):
+                        message = message(float(diagnostic[1]))
+                    raise RuntimeError(message)
+
             output_tensors = []
-            for i in range(len(graph._output_memref)):
+            for i in range(result_count):
                 out_desc = getattr(output_struct, str(i))
                 out = rt.ranked_memref_to_numpy(ctypes.pointer(out_desc))
-                if isinstance(out, np.ndarray) and out.dtype == np.uint16:
-                    out = _bf16_uint16_numpy_to_f32(out)
-                if isinstance(out, np.ndarray):
-                    output_tensors.append(torch.from_numpy(out))
+                if graph._output_element_types[i] == "bf16":
+                    tensor = torch.from_numpy(np.asarray(out)).view(
+                        torch.bfloat16
+                    )
+                elif isinstance(out, np.ndarray):
+                    tensor = torch.from_numpy(out)
                 else:
-                    output_tensors.append(torch.tensor(out))
+                    tensor = torch.tensor(out)
+                output_tensors.append(tensor)
             return output_tensors
 
         return exec_buddy_graph

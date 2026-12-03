@@ -1,5 +1,7 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
 
+from functools import partial
+
 import torch
 from aten_coverage_runner import run_aten_coverage_batch
 
@@ -573,6 +575,19 @@ def _template_lstm_input():
 
 
 # Register custom templates or skips.
+def _template_logspace(overload):
+    start, end = -2.0, 2.0
+    endpoints = overload.removesuffix("_out")
+    if endpoints.startswith("Tensor_"):
+        start = torch.tensor(start)
+    if endpoints.endswith("_Tensor"):
+        end = torch.tensor(end)
+    kwargs = (
+        {"out": torch.full((5,), -17.0)} if overload.endswith("out") else {}
+    )
+    return [start, end, 5, -2.0], kwargs
+
+
 CUSTOM_TEMPLATES.update(
     {
         "item.default": _template_item,
@@ -645,14 +660,20 @@ CUSTOM_TEMPLATES.update(
         # torch.compile doesn't support named tensors / dimname-based overloads.
         "logsumexp.names": _skip("named_tensor_unsupported"),
         "logsumexp.names_out": _skip("named_tensor_unsupported"),
-        "logspace.Tensor_Tensor": _skip("backend_crash_logspace"),
-        "logspace.Tensor_Tensor_out": _skip("backend_crash_logspace"),
-        "logspace.Tensor_Scalar": _skip("backend_crash_logspace"),
-        "logspace.Scalar_Tensor": _skip("backend_crash_logspace"),
-        "logspace.default": _skip("backend_crash_logspace"),
-        "logspace.out": _skip("backend_crash_logspace"),
-        "logspace.Tensor_Scalar_out": _skip("backend_crash_logspace"),
-        "logspace.Scalar_Tensor_out": _skip("backend_crash_logspace"),
+        "logspace.Tensor_Tensor": partial(_template_logspace, "Tensor_Tensor"),
+        "logspace.Tensor_Tensor_out": partial(
+            _template_logspace, "Tensor_Tensor_out"
+        ),
+        "logspace.Tensor_Scalar": partial(_template_logspace, "Tensor_Scalar"),
+        "logspace.Scalar_Tensor": partial(_template_logspace, "Scalar_Tensor"),
+        "logspace.default": partial(_template_logspace, "default"),
+        "logspace.out": partial(_template_logspace, "out"),
+        "logspace.Tensor_Scalar_out": partial(
+            _template_logspace, "Tensor_Scalar_out"
+        ),
+        "logspace.Scalar_Tensor_out": partial(
+            _template_logspace, "Scalar_Tensor_out"
+        ),
         "log.int_int": _template_log_inputs,
         "log.float_float": _template_log_float_inputs,
         "log.Scalar": lambda: _template_scalar_input(2.0),
