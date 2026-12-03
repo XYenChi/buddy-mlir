@@ -1,10 +1,10 @@
 """Lower ATen Lanczos-3 antialiased resampling with separable CPU weights."""
+
 import math
 
 import buddy_mlir.ir as ir
 import numpy as np
-from buddy_mlir.dialects import arith, scf, tensor
-
+from buddy_mlir.dialects import arith, tensor
 
 from .utils import _argument, _index, _integer_sign_cast, _loops
 
@@ -147,7 +147,10 @@ def _resize_axis(
             value = tensor.ExtractOp(source, position).result
             coefficient = tensor.ExtractOp(weight_table, [output, tap]).result
             if fixed:
-                extended = arith.ExtUIOp(coefficient_type, _integer_sign_cast(value, ir.IntegerType.get_signless(8))).result
+                extended = arith.ExtUIOp(
+                    coefficient_type,
+                    _integer_sign_cast(value, ir.IntegerType.get_signless(8)),
+                ).result
                 return arith.MulIOp(extended, coefficient).result
             return arith.MulFOp(value, coefficient).result
 
@@ -167,7 +170,13 @@ def _resize_axis(
             rounded = arith.ShRUIOp(
                 arith.AddIOp(value, rounding).result, shift
             ).result
-            value = _integer_sign_cast(arith.TruncIOp(ir.IntegerType.get_signless(8), arith.MinUIOp(rounded, maximum).result).result, dtype)
+            value = _integer_sign_cast(
+                arith.TruncIOp(
+                    ir.IntegerType.get_signless(8),
+                    arith.MinUIOp(rounded, maximum).result,
+                ).result,
+                dtype,
+            )
         return [tensor.InsertOp(value, states[0], list(indices)).result]
 
     result = _loops(

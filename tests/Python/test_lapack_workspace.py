@@ -11,6 +11,7 @@ from buddy_mlir.dialects import func, tensor
 def check(lower, shape, element, exceeds_limit):
     module = ir.Module.create()
     with ir.InsertionPoint(module.body):
+
         @func.FuncOp.from_py_func()
         def probe():
             x = tensor.EmptyOp(shape, element).result

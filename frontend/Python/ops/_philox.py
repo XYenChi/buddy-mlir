@@ -1,9 +1,10 @@
 """Stateless Philox-4x32-10 key derivation for the CPU ATen schemas."""
+
 import math
 
-from buddy_mlir.dialects import math as math_dialect
 import buddy_mlir.ir as ir
 from buddy_mlir.dialects import arith, tensor
+from buddy_mlir.dialects import math as math_dialect
 
 from .utils import _argument, _index, _integer_sign_cast, _loops
 
@@ -84,7 +85,11 @@ def _derive_keys(key, output_shape, folded=None):
             )
             for axis in (0, 1)
         )
-        step = arith.IndexCastOp(i64, positions[0]).result if folded is None else folded
+        step = (
+            arith.IndexCastOp(i64, positions[0]).result
+            if folded is None
+            else folded
+        )
         offset = arith.AddIOp(offset, step).result
         left, right = _key_bits(_rounds(seed, offset, i32, i64), i64)
         first = arith.CmpIOp(
@@ -98,13 +103,17 @@ def _derive_keys(key, output_shape, folded=None):
     bounds = [(_index(0), _index(extent), _index(1)) for extent in output_shape]
     return _loops(bounds, [output], derive)[0]
 
+
 def philox_key_fold(node, symbol_table):
     key = symbol_table[(str(node.args[0]), 0)]
     data = node.args[1] if len(node.args) > 1 else node.kwargs["data"]
     if not isinstance(data, int):
-        raise NotImplementedError("Philox scalar fold requires a static integer")
+        raise NotImplementedError(
+            "Philox scalar fold requires a static integer"
+        )
     folded = _constant(ir.IntegerType.get_signless(64), data % (1 << 64))
     return _derive_keys(key, tuple(node.tensor_meta["shape"]), folded)
+
 
 def philox_key_fold_tensor(node, symbol_table):
     key = symbol_table[(str(node.args[0]), 0)]
@@ -114,8 +123,11 @@ def philox_key_fold_tensor(node, symbol_table):
     if str(ty.element_type) != "ui64" or any(size != 1 for size in ty.shape):
         raise ValueError("Philox fold-in data must contain one uint64 value")
     value = tensor.ExtractOp(data, [_index(0)] * ty.rank).result
-    return _derive_keys(key, tuple(node.tensor_meta["shape"]),
-                        _integer_sign_cast(value, ir.IntegerType.get_signless(64)))
+    return _derive_keys(
+        key,
+        tuple(node.tensor_meta["shape"]),
+        _integer_sign_cast(value, ir.IntegerType.get_signless(64)),
+    )
 
 
 def _lane_value(words, lane, width, i64):
@@ -281,8 +293,12 @@ def philox_uniform(node, symbol_table):
     source = symbol_table[(str(node.args[0]), 0)]
     key = symbol_table[(str(node.args[1]), 0)]
     output = ir.RankedTensorType(source.type)
-    lanes, sample = _uniform_sample(node, symbol_table, output.element_type, tuple(output.shape))
-    return _generate_samples(tuple(output.shape), output.element_type, key, lanes, sample)
+    lanes, sample = _uniform_sample(
+        node, symbol_table, output.element_type, tuple(output.shape)
+    )
+    return _generate_samples(
+        tuple(output.shape), output.element_type, key, lanes, sample
+    )
 
 
 def _normal_sample(node, dtype):
@@ -343,7 +359,9 @@ def philox_normal(node, symbol_table):
     key = symbol_table[(str(node.args[1]), 0)]
     output = ir.RankedTensorType(source.type)
     lanes, sample = _normal_sample(node, output.element_type)
-    return _generate_samples(tuple(output.shape), output.element_type, key, lanes, sample)
+    return _generate_samples(
+        tuple(output.shape), output.element_type, key, lanes, sample
+    )
 
 
 def _integer_sample(node, dtype):
@@ -388,4 +406,6 @@ def philox_randint(node, symbol_table):
     key = symbol_table[(str(node.args[1]), 0)]
     output = ir.RankedTensorType(source.type)
     lanes, sample = _integer_sample(node, output.element_type)
-    return _generate_samples(tuple(output.shape), output.element_type, key, lanes, sample)
+    return _generate_samples(
+        tuple(output.shape), output.element_type, key, lanes, sample
+    )

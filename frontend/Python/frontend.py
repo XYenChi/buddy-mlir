@@ -1552,6 +1552,7 @@ class DynamoCompiler:
         shared_libs.append(
             get_openmp_runtime_path(lib_base_path, lib_extension)
         )
+
         def external_library(name):
             # CMake places runtime libraries alongside python_packages; the
             # wheel stages the same files under the sibling buddy_tools package.
@@ -1559,12 +1560,19 @@ class DynamoCompiler:
             filename = name + lib_extension
             build_library = root.parent / "lib" / filename
             wheel_library = root / "buddy_tools" / "lib" / filename
-            return str(wheel_library if wheel_library.is_file() else build_library)
+            return str(
+                wheel_library if wheel_library.is_file() else build_library
+            )
+
         read_lapack_status = None
-        if any(isinstance(n, (MatrixSqrthOp, LinalgPolarOp)) for n in graph.body):
+        if any(
+            isinstance(n, (MatrixSqrthOp, LinalgPolarOp)) for n in graph.body
+        ):
             library = external_library("libbuddy_external_lapack")
             if not os.path.isfile(library):
-                raise RuntimeError("Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth and linalg_polar")
+                raise RuntimeError(
+                    "Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth and linalg_polar"
+                )
             shared_libs.append(library)
             read_lapack_status = ctypes.CDLL(library).buddy_take_lapack_info
             read_lapack_status.restype = ctypes.c_int
@@ -1645,7 +1653,9 @@ class DynamoCompiler:
             if read_lapack_status is not None:
                 info = read_lapack_status()
                 if info == -10000:
-                    raise RuntimeError("LAPACK workspace exceeds the LP64 size limit")
+                    raise RuntimeError(
+                        "LAPACK workspace exceeds the LP64 size limit"
+                    )
                 if info == -10001:
                     raise MemoryError("could not allocate LAPACK workspace")
                 if info:

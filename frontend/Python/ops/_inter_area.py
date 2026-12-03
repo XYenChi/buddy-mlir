@@ -2,10 +2,10 @@
 
 import math
 
-import numpy as np
-
 import buddy_mlir.ir as ir
+import numpy as np
 from buddy_mlir.dialects import tensor
+
 from ._lanczos2d import _resize_axis, _zero_tensor
 from .utils import _argument, _index, _loops
 

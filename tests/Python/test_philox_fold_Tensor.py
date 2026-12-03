@@ -2,7 +2,6 @@
 # RUN: %PYTHON %s
 """Exact CPU key operations, scalar Philox and hash_tensor through Buddy JIT."""
 
-
 import torch
 from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
 from torch._inductor.decomposition import decompositions
@@ -42,13 +41,17 @@ def main():
         return torch.ops.aten._philox_key_fold_in.Tensor(key, data)
 
     for profile in ("plain", "batched", "empty"):
-        native, verify = _compile(call, 'PhiloxKeyFoldTensorOp')
+        native, verify = _compile(call, "PhiloxKeyFoldTensorOp")
         for index in range(2):
-            key = _key(index, batched=profile=="batched", empty=profile=="empty")
+            key = _key(
+                index, batched=profile == "batched", empty=profile == "empty"
+            )
             data = torch.tensor([(1 << 64) - 1 - index], dtype=torch.uint64)
             actual = native(key, data)
             expected = call(key, data)
-            assert actual.dtype == expected.dtype and torch.equal(actual, expected)
+            assert actual.dtype == expected.dtype and torch.equal(
+                actual, expected
+            )
             assert not torch._C._is_alias_of(actual, key)
         verify()
     print("PHILOX_KEY_FOLD_PASS cases=6")

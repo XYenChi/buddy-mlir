@@ -1,8 +1,8 @@
 # REQUIRES: aten-_upsample_inter_area2d.default
 # RUN: %PYTHON %s
 import torch
-from torch._inductor.decomposition import decompositions
 from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
+from torch._inductor.decomposition import decompositions
 
 
 def call(x, size):
@@ -15,8 +15,12 @@ for dtype in (torch.float32, torch.float64, torch.uint8):
         x = x.contiguous(memory_format=memory_format)
         for size in ([3, 4], [7, 9], [5, 7]):
             compiler = DynamoCompiler(aot_autograd_decomposition=decompositions)
-            native = torch.compile(call, backend=TorchCompileBackend(compiler),
-                                   fullgraph=True, dynamic=False)
+            native = torch.compile(
+                call,
+                backend=TorchCompileBackend(compiler),
+                fullgraph=True,
+                dynamic=False,
+            )
             result = native(x, size)
             torch.testing.assert_close(result, call(x, size), check_stride=True)
             assert not torch._C._is_alias_of(result, x)

@@ -2,7 +2,6 @@
 # RUN: %PYTHON %s
 """Exact CPU key operations, scalar Philox and hash_tensor through Buddy JIT."""
 
-
 import torch
 from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
 from torch._inductor.decomposition import decompositions
@@ -44,10 +43,14 @@ def main():
     for profile in ("plain", "batched", "empty"):
         native, verify = _compile(call, "PhiloxKeySplitOp")
         for index in range(2):
-            key = _key(index, batched=profile=="batched", empty=profile=="empty")
+            key = _key(
+                index, batched=profile == "batched", empty=profile == "empty"
+            )
             actual = native(key)
             expected = call(key)
-            assert actual.dtype == expected.dtype and torch.equal(actual, expected)
+            assert actual.dtype == expected.dtype and torch.equal(
+                actual, expected
+            )
             assert not torch._C._is_alias_of(actual, key)
         verify()
     print("PHILOX_KEY_SPLIT_PASS cases=6")

@@ -2,16 +2,18 @@
 # RUN: %PYTHON %s
 
 import torch
-from torch._inductor.decomposition import decompositions
-
 from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
+from torch._inductor.decomposition import decompositions
 
 
 def check_native(function, x):
     torch._dynamo.reset()
     compiler = DynamoCompiler(aot_autograd_decomposition=decompositions)
     native = torch.compile(
-        function, backend=TorchCompileBackend(compiler), fullgraph=True, dynamic=False
+        function,
+        backend=TorchCompileBackend(compiler),
+        fullgraph=True,
+        dynamic=False,
     )
     actual = native(x)
     expected = function(x)
@@ -33,13 +35,17 @@ def resize_with_sum(x):
 
 
 for channels in (1, 3):
-    x = torch.arange(channels * 35, dtype=torch.float32).reshape(1, channels, 5, 7)
+    x = torch.arange(channels * 35, dtype=torch.float32).reshape(
+        1, channels, 5, 7
+    )
     for memory_format in (torch.contiguous_format, torch.channels_last):
         check_native(resize_with_sum, x.to(memory_format=memory_format))
 
 
 def resize_byte(x):
-    return (torch.ops.aten._upsample_inter_area2d.default(x, [5, 5], 1.06, 0.8),)
+    return (
+        torch.ops.aten._upsample_inter_area2d.default(x, [5, 5], 1.06, 0.8),
+    )
 
 
 # INTER_AREA recovers channels-last for an HWC byte image with a size-1

@@ -34,9 +34,12 @@ static void matrixSqrth(const T *input, T *output, int64_t batch, int64_t dim,
   int query = -1, iquery = 0, info = 0;
   T wquery = 0;
   const char job = 'V', triangle = 'L';
-  eigh(&job, &triangle, &n, vectors.data(), &stride, values.data(),
-       &wquery, &query, &iquery, &query, &info);
-  if (info != 0) { reportLapackInfo(info); return; }
+  eigh(&job, &triangle, &n, vectors.data(), &stride, values.data(), &wquery,
+       &query, &iquery, &query, &info);
+  if (info != 0) {
+    reportLapackInfo(info);
+    return;
+  }
   int lwork = workspaceSize(std::real(wquery)), liwork = iquery;
   if (!lwork || liwork <= 0) {
     reportLapackInfo(workspaceOverflow);
@@ -60,35 +63,42 @@ static void matrixSqrth(const T *input, T *output, int64_t batch, int64_t dim,
       for (int j = 0; j <= i; ++j) {
         T sum = 0;
         for (int k = 0; k < n; ++k)
-          sum += vectors[i + k * dim] * values[k] * adjoint(vectors[j + k * dim]);
+          sum +=
+              vectors[i + k * dim] * values[k] * adjoint(vectors[j + k * dim]);
         output[i * dim + j] = sum;
         output[j * dim + i] = adjoint(sum);
       }
   }
 }
 
-extern "C" void _mlir_ciface_buddy_sqrth_f32(const float *a, float *out, int64_t b, int64_t n) {
+extern "C" void _mlir_ciface_buddy_sqrth_f32(const float *a, float *out,
+                                             int64_t b, int64_t n) {
   runLapack([&] { matrixSqrth(a, out, b, n, ssyevd_); });
 }
-extern "C" void _mlir_ciface_buddy_sqrth_f64(const double *a, double *out, int64_t b, int64_t n) {
+extern "C" void _mlir_ciface_buddy_sqrth_f64(const double *a, double *out,
+                                             int64_t b, int64_t n) {
   runLapack([&] { matrixSqrth(a, out, b, n, dsyevd_); });
 }
 
 using C64 = std::complex<float>;
 using C128 = std::complex<double>;
 extern "C" {
-void cheevd_(const char*, const char*, const int*, C64*, const int*, float*, C64*,
-             const int*, float*, const int*, int*, const int*, int*);
-void zheevd_(const char*, const char*, const int*, C128*, const int*, double*, C128*,
-             const int*, double*, const int*, int*, const int*, int*);
+void cheevd_(const char *, const char *, const int *, C64 *, const int *,
+             float *, C64 *, const int *, float *, const int *, int *,
+             const int *, int *);
+void zheevd_(const char *, const char *, const int *, C128 *, const int *,
+             double *, C128 *, const int *, double *, const int *, int *,
+             const int *, int *);
 }
 
 template <typename C, typename Eigh>
-static void complexSqrth(const C *a, C *output, int64_t b, int64_t n, Eigh eigh) {
+static void complexSqrth(const C *a, C *output, int64_t b, int64_t n,
+                         Eigh eigh) {
   using R = decltype(std::real(C{}));
   std::vector<R> rwork(1);
   auto solve = [&](auto job, auto lower, auto size, auto matrix, auto lda,
-                   auto values, auto work, auto lw, auto iwork, auto liw, auto info) {
+                   auto values, auto work, auto lw, auto iwork, auto liw,
+                   auto info) {
     int lrw = *lw == -1 ? -1 : static_cast<int>(rwork.size());
     eigh(job, lower, size, matrix, lda, values, work, lw, rwork.data(), &lrw,
          iwork, liw, info);
@@ -102,9 +112,11 @@ static void complexSqrth(const C *a, C *output, int64_t b, int64_t n, Eigh eigh)
   };
   matrixSqrth(a, output, b, n, solve);
 }
-extern "C" void _mlir_ciface_buddy_sqrth_c64(const C64 *a, C64 *o, int64_t b, int64_t n) {
+extern "C" void _mlir_ciface_buddy_sqrth_c64(const C64 *a, C64 *o, int64_t b,
+                                             int64_t n) {
   runLapack([&] { complexSqrth(a, o, b, n, cheevd_); });
 }
-extern "C" void _mlir_ciface_buddy_sqrth_c128(const C128 *a, C128 *o, int64_t b, int64_t n) {
+extern "C" void _mlir_ciface_buddy_sqrth_c128(const C128 *a, C128 *o, int64_t b,
+                                              int64_t n) {
   runLapack([&] { complexSqrth(a, o, b, n, zheevd_); });
 }
