@@ -993,18 +993,23 @@ class DynamoCompiler:
             from torch.fx.experimental.symbolic_shapes import guard_int
 
             placeholders = [n for n in _gm.graph.nodes if n.op == "placeholder"]
-            scalar_positions = {}
+            scalar_positions = set()
+            specialized = {}
             for i, (node, value) in enumerate(zip(placeholders, _inputs)):
                 if isinstance(value, torch.SymInt):
-                    concrete = guard_int(value)
-                    scalar_positions[i] = concrete
-                    for user in list(node.users):
-                        user.args = torch.fx.map_arg(
-                            user.args, lambda arg: concrete if arg is node else arg
-                        )
-                        user.kwargs = torch.fx.map_arg(
-                            user.kwargs, lambda arg: concrete if arg is node else arg
-                        )
+                    scalar_positions.add(i)
+                    specialized[node] = guard_int(value)
+            for node in _gm.graph.nodes:
+                value = node.meta.get("val")
+                if (node.op == "call_function"
+                        and isinstance(value, torch.SymInt)
+                        and all(user.op != "output" for user in node.users)):
+                    specialized[node] = guard_int(value)
+            for node, concrete in specialized.items():
+                for user in list(node.users):
+                    replace = lambda arg: concrete if arg is node else arg
+                    user.args = torch.fx.map_arg(user.args, replace)
+                    user.kwargs = torch.fx.map_arg(user.kwargs, replace)
 
             graph = Graph(
                 self._ops_registry,
@@ -1026,7 +1031,7 @@ class DynamoCompiler:
             # collect each type of nodes into the corresponding list.
             # ===--------------------------------------------------
             for i, node in enumerate(all_nodes):
-                if i in scalar_positions:
+                if node in specialized:
                     continue
                 if i in params_pos:
                     param_nodes.append(node)
