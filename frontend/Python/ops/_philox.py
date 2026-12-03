@@ -110,3 +110,14 @@ def philox_key_fold(node, symbol_table):
         raise NotImplementedError("Philox scalar fold requires a static integer")
     folded = _constant(ir.IntegerType.get_signless(64), data % (1 << 64))
     return _derive_keys(key, tuple(node.tensor_meta["shape"]), folded)
+
+def philox_key_fold_tensor(node, symbol_table):
+    key = symbol_table[(str(node.args[0]), 0)]
+    arg = node.args[1] if len(node.args) > 1 else node.kwargs["data"]
+    data = symbol_table[(str(arg), 0)]
+    ty = ir.RankedTensorType(data.type)
+    if str(ty.element_type) != "ui64" or any(size != 1 for size in ty.shape):
+        raise ValueError("Philox fold-in data must contain one uint64 value")
+    value = tensor.ExtractOp(data, [_index(0)] * ty.rank).result
+    return _derive_keys(key, tuple(node.tensor_meta["shape"]),
+                        _integer_sign_cast(value, ir.IntegerType.get_signless(64)))

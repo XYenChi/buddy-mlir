@@ -1445,6 +1445,14 @@ class PhiloxKeyFoldOp(Op):
         self._op_type = OpType.ElementwiseType
 
 
+class PhiloxKeyFoldTensorOp(Op):
+    """Fold a Tensor counter increment into a Philox key."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
 class PhiloxKeySplitOp(Op):
     """Derive a batch of independent keys using Philox-4x32-10."""
 
