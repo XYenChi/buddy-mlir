@@ -66,6 +66,12 @@ def _is_unsupported_get_attr(gm_node) -> bool:
     return gm_node.op == "get_attr" and "_tensor_constant" not in gm_node.name
 
 
+def _foreach_mm(self, mat2):
+    if not self or len(self) != len(mat2):
+        raise RuntimeError("_foreach_mm expects equally sized nonempty tensor lists")
+    return [torch.mm(left, right) for left, right in zip(self, mat2)]
+
+
 class DynamoCompiler:
     """
     Dynamo Compiler is one of the frontends of Buddy Compiler.
@@ -124,7 +130,10 @@ class DynamoCompiler:
         if primary_registry is None:
             primary_registry = {}
         self._func_name = func_name
-        self._aot_autograd_decomposition = aot_autograd_decomposition
+        self._aot_autograd_decomposition = dict(aot_autograd_decomposition or {})
+        foreach_mm = getattr(torch.ops.aten, "_foreach_mm", None)
+        if foreach_mm is not None:
+            self._aot_autograd_decomposition.setdefault(foreach_mm.default, _foreach_mm)
         self._verbose = verbose
         self._verbose_path = (
             Path(verbose_path) if verbose_path is not None else None
