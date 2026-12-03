@@ -205,6 +205,7 @@ class DynamoCompiler:
             "_philox_randint.default": PhiloxRandintOp,
             "linalg_polar.default": LinalgPolarOp,
             "linalg_matrix_sqrth.default": MatrixSqrthOp,
+            "_upsample_inter_area2d.default": InterArea2dOp,
             "_philox_key_split.default": PhiloxKeySplitOp,
             "neg.default": NegOp,
             "cat.default": CatOp,
@@ -729,6 +730,8 @@ class DynamoCompiler:
 
     def _torch_dtype_translate(self, dtype):
         match dtype:
+            case "torch.uint8":
+                return TensorDType.UInt8
             case "torch.uint64":
                 return TensorDType.UInt64
             case "torch.int64":
@@ -1243,8 +1246,20 @@ class DynamoCompiler:
             if return_type == "buddy":
                 exec_list = self._dynamo_run_for_graph(graph)
 
+                channels_last_results = []
+                output = next(n for n in _gm.graph.nodes if n.op == "output")
+                for index, value in enumerate(output.args[0]):
+                    if getattr(getattr(value, "target", None), "__name__", None) == "_upsample_inter_area2d.default":
+                        from torch._prims_common import upsample_output_memory_format
+
+                        source = value.args[0].meta["val"]
+                        if upsample_output_memory_format(source, allow_single_channel=False) == torch.channels_last:
+                            channels_last_results.append(index)
+
                 def _exec(*args):
                     outs = exec_list(*(arg for i, arg in enumerate(args) if i not in scalar_positions))
+                    for index in channels_last_results:
+                        outs[index] = outs[index].contiguous(memory_format=torch.channels_last)
                     if len(outs) == 1:
                         return outs[0]
                     return tuple(outs)

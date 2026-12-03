@@ -136,17 +136,27 @@ def _constant(data, element_type):
     return arith.ConstantOp(kind, attr).result
 
 
-def _resize_axis(source, shape, dimension, output_size, tables, dtype):
+def _resize_axis(
+    source, shape, dimension, output_size, tables, dtype, *, precision=None
+):
     starts, sizes, weights = tables
     i64 = ir.IntegerType.get_signless(64)
     start_table = _constant(starts, i64)
     size_table = _constant(sizes, i64)
-    weight_table = _constant(weights, dtype)
+    fixed = precision is not None
+    coefficient_type = ir.IntegerType.get_signless(32) if fixed else dtype
+    weight_table = _constant(weights, coefficient_type)
     shape = list(shape)
     shape[dimension] = output_size
     zero, one = _index(0), _index(1)
     index_type = ir.IndexType.get()
-    initial = _zero_tensor(shape, dtype)
+    initial = (
+        tensor.EmptyOp(shape, dtype).result
+        if fixed
+        else _zero_tensor(shape, dtype)
+    )
+    if fixed:
+        from ._philox import _integer_sign_cast
 
     def pixel(indices, states):
         output = indices[dimension]
@@ -162,14 +172,28 @@ def _resize_axis(source, shape, dimension, output_size, tables, dtype):
             position[dimension] = arith.AddIOp(start, tap).result
             value = tensor.ExtractOp(source, position).result
             coefficient = tensor.ExtractOp(weight_table, [output, tap]).result
+            if fixed:
+                extended = arith.ExtUIOp(coefficient_type, _integer_sign_cast(value, ir.IntegerType.get_signless(8))).result
+                return arith.MulIOp(extended, coefficient).result
             return arith.MulFOp(value, coefficient).result
 
         first = product(zero)
+        add = arith.AddIOp if fixed else arith.AddFOp
 
         def reduce_taps(taps, scalar):
-            return [arith.AddFOp(scalar[0], product(taps[0])).result]
+            return [add(scalar[0], product(taps[0])).result]
 
         value = _loops([(one, count, one)], [first], reduce_taps)[0]
+        if fixed:
+            rounding = arith.ConstantOp(
+                coefficient_type, 1 << (precision - 1)
+            ).result
+            shift = arith.ConstantOp(coefficient_type, precision).result
+            maximum = arith.ConstantOp(coefficient_type, 255).result
+            rounded = arith.ShRUIOp(
+                arith.AddIOp(value, rounding).result, shift
+            ).result
+            value = _integer_sign_cast(arith.TruncIOp(ir.IntegerType.get_signless(8), arith.MinUIOp(rounded, maximum).result).result, dtype)
         return [tensor.InsertOp(value, states[0], list(indices)).result]
 
     result = _loops(
