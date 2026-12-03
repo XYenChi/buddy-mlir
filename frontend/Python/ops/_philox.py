@@ -321,3 +321,48 @@ def philox_normal(node, symbol_table):
     output = ir.RankedTensorType(source.type)
     lanes, sample = _normal_sample(node, output.element_type)
     return _generate_samples(tuple(output.shape), output.element_type, key, lanes, sample)
+
+
+def _integer_sample(node, dtype):
+    width = ir.IntegerType(dtype).width
+    lanes = 2 if width == 64 else 4
+    sample_width = 64 if width == 64 else 32
+    unsigned = str(dtype).startswith("ui")
+    lower_limit = 0 if unsigned else -(1 << (width - 1))
+    upper_limit = (1 << width) if unsigned else (1 << (width - 1))
+    low = _argument(node, 2, "low")
+    high = _argument(node, 3, "high")
+    lo = lower_limit if low is None else int(low)
+    hi = upper_limit if high is None else int(high)
+    if not lower_limit <= lo < hi <= upper_limit:
+        raise ValueError(
+            "Philox randint bounds are outside the destination range"
+        )
+    full = lo == lower_limit and high is None
+    count = hi - lo
+    if sample_width == 32 and count >= 2**28 and 2**32 % count:
+        raise ValueError(
+            "Philox randint interval is too large for its sample size"
+        )
+    result_type = ir.IntegerType.get_signless(width)
+
+    def sample(words, lane, positions, i64):
+        word = _lane_value(words, lane, sample_width, i64)
+        if not full:
+            reduced = arith.RemUIOp(word, _constant(word.type, count)).result
+            word = arith.AddIOp(
+                reduced, _constant(word.type, lo % 2**sample_width)
+            ).result
+        if word.type != result_type:
+            word = arith.TruncIOp(result_type, word).result
+        return _integer_sign_cast(word, dtype) if unsigned else word
+
+    return lanes, sample
+
+
+def philox_randint(node, symbol_table):
+    source = symbol_table[(str(node.args[0]), 0)]
+    key = symbol_table[(str(node.args[1]), 0)]
+    output = ir.RankedTensorType(source.type)
+    lanes, sample = _integer_sample(node, output.element_type)
+    return _generate_samples(tuple(output.shape), output.element_type, key, lanes, sample)

@@ -1469,6 +1469,14 @@ class PhiloxNormalOp(Op):
         self._op_type = OpType.ElementwiseType
 
 
+class PhiloxRandintOp(Op):
+    """Generate randint samples from an explicit Philox key."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
 class PhiloxKeySplitOp(Op):
     """Derive a batch of independent keys using Philox-4x32-10."""
 
