@@ -972,6 +972,24 @@ class DynamoCompiler:
 
         def _compiler(_gm: torch.fx.GraphModule, _inputs: list[torch.Tensor]):
             """Compile a FX graph in Aten/Prims IR to MLIR."""
+            # The native memref ABI accepts tensors. Specialize backed symbolic
+            # scalar inputs and let Dynamo invalidate the graph on a new value.
+            from torch.fx.experimental.symbolic_shapes import guard_int
+
+            placeholders = [n for n in _gm.graph.nodes if n.op == "placeholder"]
+            scalar_positions = {}
+            for i, (node, value) in enumerate(zip(placeholders, _inputs)):
+                if isinstance(value, torch.SymInt):
+                    concrete = guard_int(value)
+                    scalar_positions[i] = concrete
+                    for user in list(node.users):
+                        user.args = torch.fx.map_arg(
+                            user.args, lambda arg: concrete if arg is node else arg
+                        )
+                        user.kwargs = torch.fx.map_arg(
+                            user.kwargs, lambda arg: concrete if arg is node else arg
+                        )
+
             graph = Graph(
                 self._ops_registry,
                 self._func_name,
@@ -981,7 +999,7 @@ class DynamoCompiler:
                 self._enable_external_calls,
             )
             graph._params_ref = params_flat
-            graph._runtime_inputs_ref = runtime_inputs_flat
+            graph._runtime_inputs_ref = [inputs[i] for i in inputs_pos if i not in scalar_positions]
             param_nodes = []
             buffers_nodes = []
             input_nodes = []
@@ -992,6 +1010,8 @@ class DynamoCompiler:
             # collect each type of nodes into the corresponding list.
             # ===--------------------------------------------------
             for i, node in enumerate(all_nodes):
+                if i in scalar_positions:
+                    continue
                 if i in params_pos:
                     param_nodes.append(node)
                 elif i in buffers_pos:
@@ -1196,7 +1216,7 @@ class DynamoCompiler:
                 exec_list = self._dynamo_run_for_graph(graph)
 
                 def _exec(*args):
-                    outs = exec_list(*args)
+                    outs = exec_list(*(arg for i, arg in enumerate(args) if i not in scalar_positions))
                     if len(outs) == 1:
                         return outs[0]
                     return tuple(outs)
