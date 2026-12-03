@@ -24,12 +24,42 @@ def matrix_sqrth(node, symbol_table):
     dims = [arith.ConstantOp(index, ir.IntegerAttr.get(index, n)).result
             for n in (math.prod(shape[:-2]), shape[-1])]
     name = "buddy_sqrth_" + {"complex<f32>": "c64", "complex<f64>": "c128"}.get(str(elem), str(elem))
+    _call_kernel(name, ptrs + dims)
+    return bufferization.ToTensorOp(tensor_type, output, restrict=True)
+
+
+def _call_kernel(name, args):
+    index = ir.IndexType.get()
     parent = ir.InsertionPoint.current.block.owner.operation
     while parent.name != "builtin.module":
         parent = parent.parent
     symbols = ir.SymbolTable(parent)
     if name not in symbols:
         with ir.InsertionPoint(parent.regions[0].blocks[0]):
-            func.FuncOp(name, ir.FunctionType.get([index] * 4, []), visibility="private")
-    func.call([], name, [*ptrs, *dims])
-    return bufferization.ToTensorOp(tensor_type, output, restrict=True)
+            func.FuncOp(name, ir.FunctionType.get([index] * len(args), []), visibility="private")
+    func.call([], name, args)
+
+def polar(node, symbol_table):
+    x = symbol_table[(str(node.args[0]), 0)]
+    tensor_type = ir.RankedTensorType(x.type)
+    shape = list(tensor_type.shape)
+    elem = tensor_type.element_type
+    if str(elem) not in ("f32", "f64", "complex<f32>", "complex<f64>"):
+        raise NotImplementedError("polar requires float32/64 or complex64/128")
+    if len(shape) < 2 or shape[-2] < shape[-1] or any(n < 0 for n in shape):
+        raise ValueError("polar requires static matrices with rows >= columns")
+    if max(shape[-2:]) > 32766:
+        raise NotImplementedError("matrix exceeds the supported LP64 workspace limit")
+    rows, cols = shape[-2:]
+    hshape = [*shape[:-2], cols, cols]
+    utype = ir.MemRefType.get(shape, elem)
+    source = bufferization.ToBufferOp(utype, x).result
+    u = memref.AllocOp(utype, [], []).result
+    h = memref.AllocOp(ir.MemRefType.get(hshape, elem), [], []).result
+    args = [memref.ExtractAlignedPointerAsIndexOp(v).result for v in (source, u, h)]
+    index = ir.IndexType.get()
+    args.extend(arith.ConstantOp(index, ir.IntegerAttr.get(index, n)).result
+                for n in (math.prod(shape[:-2]), rows, cols))
+    _call_kernel("buddy_polar_" + {"complex<f32>": "c64", "complex<f64>": "c128"}.get(str(elem), str(elem)), args)
+    return (bufferization.ToTensorOp(tensor_type, u, restrict=True),
+            bufferization.ToTensorOp(ir.RankedTensorType.get(hshape, elem), h, restrict=True))

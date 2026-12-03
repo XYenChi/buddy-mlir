@@ -1477,6 +1477,14 @@ class PhiloxRandintOp(Op):
         self._op_type = OpType.ElementwiseType
 
 
+class LinalgPolarOp(Op):
+    """Return the unitary and positive factors of a matrix."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
 class MatrixSqrthOp(Op):
     """Hermitian positive semidefinite matrix square root."""
 

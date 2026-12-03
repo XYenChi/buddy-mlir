@@ -203,6 +203,7 @@ class DynamoCompiler:
             "_philox_uniform.default": PhiloxUniformOp,
             "_philox_normal.default": PhiloxNormalOp,
             "_philox_randint.default": PhiloxRandintOp,
+            "linalg_polar.default": LinalgPolarOp,
             "linalg_matrix_sqrth.default": MatrixSqrthOp,
             "_philox_key_split.default": PhiloxKeySplitOp,
             "neg.default": NegOp,
@@ -1456,7 +1457,7 @@ class DynamoCompiler:
             os.path.join(path_prefix, "../../../lib")
         )
         read_lapack_status = None
-        if any(isinstance(n, MatrixSqrthOp) for n in graph.body):
+        if any(isinstance(n, (MatrixSqrthOp, LinalgPolarOp)) for n in graph.body):
             library = os.path.join(buddy_lib_base_path, "libbuddy_external_lapack" + lib_extension)
             if not os.path.isfile(library):
                 raise RuntimeError("Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth")
