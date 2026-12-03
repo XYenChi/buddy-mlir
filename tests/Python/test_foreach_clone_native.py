@@ -27,4 +27,14 @@ result = native(x, y)
 torch.testing.assert_close(result, call(x, y), check_stride=True)
 assert all(not torch._C._is_alias_of(a, b) for a, b in zip(result, (x, y)))
 
+# BF16 travels through the memref ABI as uint16 words. Preserve signed zero
+# and NaN payloads, as well as the dtype of each entry in a mixed result.
+bits = torch.tensor([0x8000, 0x3F80, 0x7FC1, 0xFFC3], dtype=torch.uint16)
+x = bits.view(torch.bfloat16)
+y = torch.randn(4)
+cloned_x, cloned_y = native(x, y)
+assert cloned_x.dtype == torch.bfloat16
+torch.testing.assert_close(cloned_x.view(torch.uint16), bits)
+torch.testing.assert_close(cloned_y, y)
+
 print("FOREACH_CLONE_PASS")

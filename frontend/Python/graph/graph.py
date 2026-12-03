@@ -179,6 +179,7 @@ class Graph:
         self._func_name = func_name
         self._ctx = ir.Context()
         self._output_memref = None
+        self._output_element_types = []
         self._output_descriptor = None
         self.execution_engine = None
         self.op_groups: dict[str, list[Op]] = {}
@@ -664,13 +665,15 @@ class Graph:
             outputs = fx_importer.get_output_nodes()
             self._outputs = outputs
         self._output_memref = []
+        self._output_element_types = []
         output_ranks = []
         output_dtypes = []
         for out_node in outputs:
             out_type = ir.RankedTensorType(out_node.type)
             shape = list(out_type.shape)
-            dtype = out_type.element_type
-            match str(dtype):
+            dtype = str(out_type.element_type)
+            self._output_element_types.append(dtype)
+            match dtype:
                 case "i1":
                     np_type = np.dtype(np.bool_)
                 case "i8":

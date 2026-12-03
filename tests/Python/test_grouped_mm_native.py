@@ -52,4 +52,8 @@ a = torch.randn(2, 8, 8)
 b = torch.randn(2, 5, 8).transpose(-1, -2)
 torch.testing.assert_close(native(a, b), grouped(a, b), check_stride=True)
 
+a = (torch.arange(128) % 3).reshape(2, 8, 8).to(torch.bfloat16)
+b = (torch.arange(80) % 3).reshape(2, 5, 8).to(torch.bfloat16).transpose(-1, -2)
+torch.testing.assert_close(native(a, b), grouped(a, b), check_stride=True)
+
 print("GROUPED_MM_PASS")
