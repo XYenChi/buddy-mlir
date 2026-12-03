@@ -276,6 +276,7 @@ from ._philox import (
     philox_uniform,
 )
 from .utils import *
+from .utils import _integer_sign_cast
 
 
 def _build_range_tensor(
@@ -2812,17 +2813,6 @@ def _map_elements(value, result_type, convert):
     return op.results[0]
 
 
-def _integer_sign_cast(value, element_type):
-    # arith uses signless integers. Preserve the bits across the tensor ABI.
-    if value.type == element_type:
-        return value
-    return ir.Operation.create(
-        "builtin.unrealized_conversion_cast",
-        operands=[value],
-        results=[element_type],
-    ).result
-
-
 def _unsigned_cast(value, target):
     source = ir.RankedTensorType(value.type).element_type
     if source == target:
@@ -2839,7 +2829,9 @@ def _unsigned_cast(value, target):
             if target.width == 8:
                 # Use a wider signed intermediate so narrowing wraps to a byte.
                 wide = arith.FPToSIOp(ir.IntegerType.get_signless(64), element)
-                bits = arith.TruncIOp(ir.IntegerType.get_signless(8), wide).result
+                bits = arith.TruncIOp(
+                    ir.IntegerType.get_signless(8), wide
+                ).result
             else:
                 bits = arith.FPToUIOp(
                     ir.IntegerType.get_signless(64), element

@@ -169,6 +169,7 @@ if config.buddy_mlir_enable_python_packages:
     # between builds of the same PyTorch release.
     packets = (
         "_foreach_clone",
+        "_foreach_mm",
         "_foreach_powsum",
         "_grouped_mm",
         "_philox_key_fold_in",

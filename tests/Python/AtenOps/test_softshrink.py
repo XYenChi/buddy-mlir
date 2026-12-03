@@ -2,10 +2,9 @@
 
 import torch
 import torch.nn.functional as F
-from torch._inductor.decomposition import decompositions as inductor_decomp
-
 from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
 from buddy.compiler.ops import tosa
+from torch._inductor.decomposition import decompositions as inductor_decomp
 
 dynamo_compiler = DynamoCompiler(
     primary_registry=tosa.ops_registry,
@@ -32,7 +31,9 @@ graphs[0].lower_to_top_level_ir()
 print(graphs[0]._imported_module)
 
 native = torch.compile(
-    softshrink_func, backend=TorchCompileBackend(dynamo_compiler), fullgraph=True
+    softshrink_func,
+    backend=TorchCompileBackend(dynamo_compiler),
+    fullgraph=True,
 )
 torch.testing.assert_close(
     native(input_data), softshrink_func(input_data), equal_nan=True

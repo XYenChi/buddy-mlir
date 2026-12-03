@@ -55,6 +55,8 @@ def _loops(bounds, states, body, indices=()):
 
 
 def _integer_sign_cast(value, target_type):
+    if value.type == target_type:
+        return value
     return ir.Operation.create(
         "builtin.unrealized_conversion_cast",
         operands=[value],
