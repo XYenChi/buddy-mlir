@@ -260,3 +260,64 @@ def philox_uniform(node, symbol_table):
     output = ir.RankedTensorType(source.type)
     lanes, sample = _uniform_sample(node, output.element_type)
     return _generate_samples(tuple(output.shape), output.element_type, key, lanes, sample)
+
+
+def _normal_sample(node, dtype):
+    lanes = 2 if str(dtype) == "f64" else 4
+    compute = ir.F64Type.get() if lanes == 2 else ir.F32Type.get()
+    mean = _float(compute, _argument(node, 2, "mean", 0.0))
+    stddev = _float(compute, _argument(node, 3, "stddev", 1.0))
+    scale = _float(compute, math.ldexp(1.0, -32))
+    float_center = _float(compute, math.ldexp(1.0, -33))
+    double_center = _float(compute, math.ldexp(1.0, -65))
+    tau = _float(compute, math.tau)
+    negative_two = _float(compute, -2.0)
+
+    def pair(first, second):
+        radius = math_dialect.SqrtOp(
+            arith.MulFOp(negative_two, math_dialect.LogOp(first).result).result
+        ).result
+        phase = arith.MulFOp(second, tau).result
+        return (
+            arith.MulFOp(radius, math_dialect.CosOp(phase).result).result,
+            arith.MulFOp(radius, math_dialect.SinOp(phase).result).result,
+        )
+
+    def sample(words, lane, positions, i64):
+        if lanes == 2:
+
+            def interval(high, low):
+                frac = arith.AddFOp(
+                    _scaled(low, compute, -64), double_center
+                ).result
+                return math_dialect.FmaOp(
+                    arith.UIToFPOp(compute, high).result, scale, frac
+                ).result
+
+            values = pair(
+                interval(words[0], words[1]), interval(words[2], words[3])
+            )
+        else:
+            samples = [
+                math_dialect.FmaOp(
+                    arith.UIToFPOp(compute, word).result, scale, float_center
+                ).result
+                for word in words
+            ]
+            values = (*pair(*samples[:2]), *pair(*samples[2:]))
+        result = math_dialect.FmaOp(
+            _lane_value(values, lane, 32, i64), stddev, mean
+        ).result
+        return (
+            arith.TruncFOp(dtype, result).result if compute != dtype else result
+        )
+
+    return lanes, sample
+
+
+def philox_normal(node, symbol_table):
+    source = symbol_table[(str(node.args[0]), 0)]
+    key = symbol_table[(str(node.args[1]), 0)]
+    output = ir.RankedTensorType(source.type)
+    lanes, sample = _normal_sample(node, output.element_type)
+    return _generate_samples(tuple(output.shape), output.element_type, key, lanes, sample)
