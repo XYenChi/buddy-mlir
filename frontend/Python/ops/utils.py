@@ -97,6 +97,8 @@ def mlir_element_type_get(type_name):
             return ir.IntegerType.get_signless(8)
         case TensorDType.Int32:
             return ir.IntegerType.get_signless(32)
+        case TensorDType.UInt64:
+            return ir.IntegerType.get_unsigned(64)
         case TensorDType.Int64:
             return ir.IntegerType.get_signless(64)
         case TensorDType.Bool:
@@ -129,6 +131,8 @@ def mlir_element_attr_get(type_name, value):
             return ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(32), int(value)
             )
+        case TensorDType.UInt64:
+            return ir.IntegerAttr.get(ir.IntegerType.get_unsigned(64), int(value))
         case TensorDType.Int64:
             return ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(64), int(value)

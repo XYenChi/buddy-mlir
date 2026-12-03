@@ -14647,6 +14647,7 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
 
 # Import func ops registry for CallOp support
 
+from ._philox import philox_key_split
 from ._lanczos2d import upsample_lanczos2d, upsample_lanczos2d_backward
 
 
@@ -14805,6 +14806,7 @@ ops_registry = {
     "NativeDropoutOp": native_dropout_op,
     # Upsampling operations
     "UpsampleLanczos2dBackwardOp": upsample_lanczos2d_backward,
+    "PhiloxKeySplitOp": philox_key_split,
     "UpsampleLanczos2dOp": upsample_lanczos2d,
     "UpsampleBilinear2dVecOp": upsample_bilinear2d_vec_op,
     "UpsampleNearest2dVecOp": upsample_nearest2d_vec_op,

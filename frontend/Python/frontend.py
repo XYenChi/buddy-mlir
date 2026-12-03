@@ -177,6 +177,7 @@ class DynamoCompiler:
             "mm.default": MatmulOp,
             "transpose.int": TransposeOp,
             "index.Tensor": IndexOp,
+            "_philox_key_split.default": PhiloxKeySplitOp,
             "neg.default": NegOp,
             "cat.default": CatOp,
             "bmm.default": BatchMatmulOp,
@@ -700,6 +701,8 @@ class DynamoCompiler:
 
     def _torch_dtype_translate(self, dtype):
         match dtype:
+            case "torch.uint64":
+                return TensorDType.UInt64
             case "torch.int64":
                 return TensorDType.Int64
             case "torch.int32":

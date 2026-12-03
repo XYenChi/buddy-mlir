@@ -677,6 +677,8 @@ class Graph:
                     np_type = np.dtype(np.int8)
                 case "i32":
                     np_type = np.dtype(np.int32)
+                case "ui64":
+                    np_type = np.dtype(np.uint64)
                 case "i64":
                     np_type = np.dtype(np.int64)
                 case "f16":
@@ -912,6 +914,8 @@ class GraphImporter:
                 return ir.IntegerType.get_signless(8)
             case TensorDType.Int32:
                 return ir.IntegerType.get_signless(32)
+            case TensorDType.UInt64:
+                return ir.IntegerType.get_unsigned(64)
             case TensorDType.Int64:
                 return ir.IntegerType.get_signless(64)
             case TensorDType.Float16:
