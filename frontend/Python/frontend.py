@@ -402,6 +402,7 @@ class DynamoCompiler:
             "hardswish.default": HardswishOp,
             "tile.default": TileOp,
             "stack.default": StackOp,
+            "_stack.default": StackOp,
             "lerp.Tensor": LerpOp,
             "lerp.Scalar": LerpOp,
             "clamp.Tensor": ClampTensorOp,

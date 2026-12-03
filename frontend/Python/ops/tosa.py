@@ -5703,7 +5703,6 @@ def stack_op(node: StackOp, symbol_table):
         raise ValueError("stack requires at least one tensor")
 
     first_shape = list(ir.RankedTensorType(input_list[0].type).shape)
-    input_dtype = ir.RankedTensorType(input_list[0].type).element_type
 
     # Handle negative dim
     ndim = len(first_shape) + 1
@@ -5714,15 +5713,10 @@ def stack_op(node: StackOp, symbol_table):
     unsqueezed_list = []
     new_shape = first_shape[:dim] + [1] + first_shape[dim:]
     for tensor in input_list:
-        unsqueeze_type = ir.RankedTensorType.get(new_shape, input_dtype)
         unsqueezed = tosa.ReshapeOp(tensor, _create_shape_operand(new_shape))
         unsqueezed_list.append(unsqueezed.result)
 
-    # Concat along the new dimension
-    output_shape = new_shape[:dim] + [len(input_list)] + new_shape[dim + 1 :]
-    result_type = ir.RankedTensorType.get(output_shape, input_dtype)
-
-    return tosa.ConcatOp(result_type, unsqueezed_list, dim)
+    return tosa.ConcatOp(unsqueezed_list, dim)
 
 
 def lerp_op(node: LerpOp, symbol_table):
