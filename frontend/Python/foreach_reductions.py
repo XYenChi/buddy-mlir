@@ -105,3 +105,13 @@ def linalg_powsum(self, ord=2, dim=None, keepdim=False, *, dtype=None):
             value = value.to(torch.float32)
     powered = torch.pow(value.abs(), ord)
     return torch.sum(powered, dim=dim, keepdim=keepdim).to(result_dtype)
+
+
+def foreach_powsum(self, ord=2, dtype=None):
+    if not isinstance(self, (list, tuple)) or not all(
+        isinstance(t, torch.Tensor) for t in self
+    ):
+        raise TypeError("Expected a tensor list")
+    if not self:
+        raise RuntimeError("Tensor list must have at least one tensor.")
+    return [linalg_powsum(t, ord, dtype=dtype) for t in self]
