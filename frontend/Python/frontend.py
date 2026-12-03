@@ -48,6 +48,7 @@ from .graph.transform import (
     trace_insertion,
 )
 from .foreach_reductions import foreach_powsum, linalg_powsum
+from .grouped_mm import grouped_mm
 from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
 from .ops.math import ops_registry as math_ops_registry
@@ -147,6 +148,9 @@ class DynamoCompiler:
         powsum = getattr(torch.ops.aten, "_foreach_powsum", None)
         if powsum is not None:
             self._aot_autograd_decomposition.setdefault(powsum.Scalar, foreach_powsum)
+        grouped = getattr(torch.ops.aten, "_grouped_mm", None)
+        if grouped is not None:
+            self._aot_autograd_decomposition.setdefault(grouped.default, grouped_mm)
         foreach_mm = getattr(torch.ops.aten, "_foreach_mm", None)
         if foreach_mm is not None:
             self._aot_autograd_decomposition.setdefault(foreach_mm.default, _foreach_mm)
