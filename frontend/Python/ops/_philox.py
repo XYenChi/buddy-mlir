@@ -64,6 +64,10 @@ def _integer_sign_cast(value, target_type):
 
 def philox_key_split(node, symbol_table):
     key = symbol_table[(str(node.args[0]), 0)]
+    return _derive_keys(key, tuple(node.tensor_meta["shape"]))
+
+
+def _derive_keys(key, output_shape, folded=None):
     key_type = ir.RankedTensorType(key.type)
     shape = tuple(key_type.shape)
     dtype = key_type.element_type
@@ -71,14 +75,13 @@ def philox_key_split(node, symbol_table):
         raise ValueError("Philox key must be uint64 with trailing extent two")
     if any(n < 0 for n in shape):
         raise NotImplementedError("Philox key needs static shapes")
-    output_shape = tuple(node.tensor_meta["shape"])
     output = tensor.EmptyOp(output_shape, dtype).result
     if 0 in output_shape:
         return output
     i32, i64 = [ir.IntegerType.get_signless(width) for width in (32, 64)]
 
     def derive(positions, states):
-        key_positions = positions[1:-1]
+        key_positions = positions[1:-1] if folded is None else positions[:-1]
         seed, offset = (
             _integer_sign_cast(
                 tensor.ExtractOp(key, [*key_positions, _index(axis)]).result,
@@ -86,7 +89,7 @@ def philox_key_split(node, symbol_table):
             )
             for axis in (0, 1)
         )
-        step = arith.IndexCastOp(i64, positions[0]).result
+        step = arith.IndexCastOp(i64, positions[0]).result if folded is None else folded
         offset = arith.AddIOp(offset, step).result
         left, right = _key_bits(_rounds(seed, offset, i32, i64), i64)
         first = arith.CmpIOp(
@@ -99,3 +102,11 @@ def philox_key_split(node, symbol_table):
 
     bounds = [(_index(0), _index(extent), _index(1)) for extent in output_shape]
     return _loops(bounds, [output], derive)[0]
+
+def philox_key_fold(node, symbol_table):
+    key = symbol_table[(str(node.args[0]), 0)]
+    data = node.args[1] if len(node.args) > 1 else node.kwargs["data"]
+    if not isinstance(data, int):
+        raise NotImplementedError("Philox scalar fold requires a static integer")
+    folded = _constant(ir.IntegerType.get_signless(64), data % (1 << 64))
+    return _derive_keys(key, tuple(node.tensor_meta["shape"]), folded)
