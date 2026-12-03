@@ -223,12 +223,43 @@ def _scaled(word, kind, shift):
     ).result
 
 
-def _uniform_sample(node, dtype):
+def _bound(value, positions, output_shape, dtype):
+    value_type = ir.RankedTensorType(value.type)
+    shape = tuple(value_type.shape)
+    trailing = positions[len(positions) - len(shape) :]
+    reference = output_shape[len(output_shape) - len(shape) :]
+    if len(shape) > len(output_shape) or any(
+        size != 1 and size != extent for size, extent in zip(shape, reference)
+    ):
+        raise ValueError("Philox tensor bound does not broadcast to the output")
+    indices = [
+        _index(0) if size == 1 else position
+        for size, position in zip(shape, trailing)
+    ]
+    element = tensor.ExtractOp(value, indices).result
+    if element.type == dtype:
+        return element
+    if str(element.type) in ("f16", "bf16") and str(dtype) in ("f16", "bf16"):
+        return arith.TruncFOp(
+            dtype, arith.ExtFOp(ir.F32Type.get(), element).result
+        ).result
+    widths = {"f16": 16, "bf16": 16, "f32": 32, "f64": 64}
+    if widths[str(element.type)] > widths[str(dtype)]:
+        return arith.TruncFOp(dtype, element).result
+    return arith.ExtFOp(dtype, element).result
+
+
+def _uniform_sample(node, symbol_table, dtype, shape):
     digits = {"f16": 11, "bf16": 8, "f32": 24, "f64": 53}[str(dtype)]
     lanes = 2 if str(dtype) == "f64" else 4
     compute = ir.F64Type.get() if lanes == 2 else ir.F32Type.get()
-    low = _float(dtype, _argument(node, 2, "low", 0.0))
-    high = _float(dtype, _argument(node, 3, "high", 1.0))
+    tensor_bounds = node._torch_op.endswith(".Tensor")
+    if tensor_bounds:
+        low = symbol_table[(str(_argument(node, 2, "low")), 0)]
+        high = symbol_table[(str(_argument(node, 3, "high")), 0)]
+    else:
+        low = _float(dtype, _argument(node, 2, "low", 0.0))
+        high = _float(dtype, _argument(node, 3, "high", 1.0))
 
     def sample(words, lane, positions, i64):
         word = _lane_value(words, lane, 64 if lanes == 2 else 32, i64)
@@ -236,8 +267,8 @@ def _uniform_sample(node, dtype):
             word, _constant(word.type, (1 << digits) - 1)
         ).result
         unit = _scaled(mantissa, compute, -digits)
-        left = low
-        right = high
+        left = _bound(low, positions, shape, dtype) if tensor_bounds else low
+        right = _bound(high, positions, shape, dtype) if tensor_bounds else high
         if compute != dtype:
             left = arith.ExtFOp(compute, left).result
             right = arith.ExtFOp(compute, right).result
@@ -258,7 +289,7 @@ def philox_uniform(node, symbol_table):
     source = symbol_table[(str(node.args[0]), 0)]
     key = symbol_table[(str(node.args[1]), 0)]
     output = ir.RankedTensorType(source.type)
-    lanes, sample = _uniform_sample(node, output.element_type)
+    lanes, sample = _uniform_sample(node, symbol_table, output.element_type, tuple(output.shape))
     return _generate_samples(tuple(output.shape), output.element_type, key, lanes, sample)
 
 

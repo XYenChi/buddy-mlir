@@ -195,6 +195,7 @@ class DynamoCompiler:
             "index.Tensor": IndexOp,
             "_philox_key_fold_in.default": PhiloxKeyFoldOp,
             "_philox_key_fold_in.Tensor": PhiloxKeyFoldTensorOp,
+            "_philox_uniform.Tensor": PhiloxUniformOp,
             "_philox_uniform.default": PhiloxUniformOp,
             "_philox_normal.default": PhiloxNormalOp,
             "_philox_randint.default": PhiloxRandintOp,
