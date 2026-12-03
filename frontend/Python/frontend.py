@@ -66,6 +66,12 @@ def _is_unsupported_get_attr(gm_node) -> bool:
     return gm_node.op == "get_attr" and "_tensor_constant" not in gm_node.name
 
 
+def _foreach_clone(self, *, memory_format=None):
+    if not self:
+        raise RuntimeError("_foreach_clone expects a nonempty tensor list")
+    return [torch.clone(tensor, memory_format=memory_format) for tensor in self]
+
+
 def _foreach_mm(self, mat2):
     if not self or len(self) != len(mat2):
         raise RuntimeError("_foreach_mm expects equally sized nonempty tensor lists")
@@ -131,6 +137,9 @@ class DynamoCompiler:
             primary_registry = {}
         self._func_name = func_name
         self._aot_autograd_decomposition = dict(aot_autograd_decomposition or {})
+        foreach_clone = getattr(torch.ops.aten, "_foreach_clone", None)
+        if foreach_clone is not None:
+            self._aot_autograd_decomposition.setdefault(foreach_clone.default, _foreach_clone)
         foreach_mm = getattr(torch.ops.aten, "_foreach_mm", None)
         if foreach_mm is not None:
             self._aot_autograd_decomposition.setdefault(foreach_mm.default, _foreach_mm)
