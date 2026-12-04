@@ -6182,9 +6182,6 @@ def squeeze_dims_op(node: SqueezeDimsOp, symbol_table):
         else:
             output_shape.append(s)
 
-    if not output_shape:
-        output_shape = [1]  # Keep at least 1 dimension
-
     return _reshape_or_extract_for_complex(input1, output_shape)
 
 
