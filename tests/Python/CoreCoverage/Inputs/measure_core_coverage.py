@@ -1,6 +1,8 @@
 """Run the installed PyTorch Core ATen and workload-observed prims cases."""
 import argparse
 import json
+import os
+import platform
 import multiprocessing
 import sys
 import traceback
@@ -13,6 +15,13 @@ from torch._inductor.decomposition import decompositions
 
 from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
 from closure_models import discover
+
+# Static metadata calls must themselves reach Buddy in standalone tests.
+STANDALONE_METADATA = {
+    "aten.sym_is_contiguous.default", "aten.sym_numel.default",
+    "aten.sym_size.int", "aten.sym_storage_offset.default", "aten.sym_stride.int",
+}
+
 
 def decode(value):
     if isinstance(value, list):
@@ -71,6 +80,11 @@ def measure(name, templates, connection):
         actual = fn(*args, **kwargs)
         if not compiler.imported_graphs:
             raise RuntimeError("Dynamo did not send a graph to Buddy")
+        if name in STANDALONE_METADATA:
+            op_key = name.removeprefix("aten.")
+            if not any(getattr(node, "_torch_op", None) == op_key
+                       for graph in compiler.imported_graphs for node in graph.body):
+                raise RuntimeError(f"{name} did not reach the Buddy graph as a standalone node")
         stage = "WRONG"
         if packet in {"empty", "empty_strided", "empty_like", "new_empty", "new_empty_strided"}:
             assert (actual.shape, actual.dtype, actual.stride()) == (expected.shape, expected.dtype, expected.stride())
@@ -123,7 +137,9 @@ def main():
             results[name].update(status="PROCESS_FAIL", exitcode=worker.exitcode)
         print(name, results[name]["status"], flush=True)
     passed = sum(row["status"] == "PASS" for row in results.values())
-    args.json.write_text(json.dumps(dict(torch=torch.__version__, workloads=workloads,
+    args.json.write_text(json.dumps(dict(torch=torch.__version__, torch_git=torch.version.git_version,
+                                         arch=platform.machine(), python=sys.version,
+                                         buddy_commit=os.environ.get("GITHUB_SHA"), workloads=workloads,
                                          passed=passed, total=len(names), results=results), indent=2))
     print(f"{passed}/{len(names)} passed")
     return int(passed != len(names))

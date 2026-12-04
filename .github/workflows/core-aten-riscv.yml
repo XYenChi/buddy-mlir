@@ -5,9 +5,17 @@ on:
     branches: [main, codex/aten-2.15-2.16-sync]
     paths:
       - 'frontend/**'
+      - 'runtime/**'
+      - 'CMakeLists.txt'
+      - 'llvm'
+      - 'tests/lit*.py*'
+      - 'tests/CMakeLists.txt'
       - 'tests/Python/CoreCoverage/**'
       - 'tests/Python/AtenOpsCoverage/**'
       - '.github/workflows/core-aten-riscv.yml'
+concurrency:
+  group: core-aten-riscv-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 
