@@ -6151,9 +6151,6 @@ def squeeze_dim_op(node: SqueezeDimOp, symbol_table):
     if 0 <= dim < len(output_shape) and output_shape[dim] == 1:
         output_shape.pop(dim)
 
-    if not output_shape:
-        output_shape = [1]  # Keep at least 1 dimension
-
     return _reshape_or_extract_for_complex(input1, output_shape)
 
 
