@@ -40,6 +40,7 @@ from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from .graph import DeviceType, Graph, NodeType, TensorDType
+from .graph.graph import _validate_matmul_vector_config
 from .graph.operation import *
 from .graph.source_meta import extract_source_meta
 from .graph.transform import (
@@ -121,6 +122,9 @@ class DynamoCompiler:
         enable_external_calls: bool = False,
         capture_scalar_outputs: bool = False,
         trace: _TraceConfig | None = None,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
     ) -> None:
         """
         Initializes the Dynamo Compiler.
@@ -151,6 +155,10 @@ class DynamoCompiler:
             _ops_map: The torch aten ops map with buddy ops.
 
         """
+        _validate_matmul_vector_config(
+            32 if matmul_vector_size is None else matmul_vector_size,
+            "fixed" if matmul_vector_type is None else matmul_vector_type,
+        )
         # Make custom dynamo compiler take effect.
         dynamo.reset()
         dynamo.config.capture_scalar_outputs = capture_scalar_outputs
@@ -164,6 +172,8 @@ class DynamoCompiler:
             Path(verbose_path) if verbose_path is not None else None
         )
         self._enable_external_calls = enable_external_calls
+        self._matmul_vector_size = matmul_vector_size
+        self._matmul_vector_type = matmul_vector_type
         self._imported_graphs = []
         self._ops_registry = {}
         self._imported_params = {}
@@ -1368,10 +1378,29 @@ class DynamoCompiler:
         self._compile_fx(exported_program.graph_module, list(args))
         return self._imported_graphs
 
-    def _dynamo_run_for_graph(self, graph):
+    def _dynamo_run_for_graph(
+        self,
+        graph,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+    ):
         """
         Build an execution callable for a specific Buddy graph.
         """
+        if matmul_vector_size is None:
+            matmul_vector_size = (
+                32
+                if self._matmul_vector_size is None
+                else self._matmul_vector_size
+            )
+        if matmul_vector_type is None:
+            matmul_vector_type = (
+                "fixed"
+                if self._matmul_vector_type is None
+                else self._matmul_vector_type
+            )
+        _validate_matmul_vector_config(matmul_vector_size, matmul_vector_type)
 
         def get_lib_extension():
             if platform.system() == "Linux":
@@ -1432,7 +1461,10 @@ class DynamoCompiler:
 
             return os.path.join(lib_base_path, "libomp" + lib_extension)
 
-        graph.compile()
+        graph.compile(
+            matmul_vector_size=matmul_vector_size,
+            matmul_vector_type=matmul_vector_type,
+        )
 
         # Collect dependency libraries.
         lib_extension = get_lib_extension()
@@ -1550,17 +1582,26 @@ class DynamoCompiler:
 
         return exec_buddy_graph
 
-    def dynamo_run(self):
+    def dynamo_run(
+        self,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+    ):
         """
-        A callable method that wraps around the `exec_buddy_graph` method.
+        Return a callable for the most recently imported graph.
 
-        Returns:
-            exec_buddy_graph: The function of the ahead-of-time compiled module,
-            return for torchdynamo's call.
+        matmul_vector_size and matmul_vector_type configure matmul lowering.
+        For example, size 4 with type "scalable" is useful on RVV targets.
+        The caller must ensure the execution target supports scalable vectors.
         """
         # Dynamo's graph break may import more than one graph.
         graph = self._imported_graphs[-1]
-        return self._dynamo_run_for_graph(graph)
+        return self._dynamo_run_for_graph(
+            graph,
+            matmul_vector_size=matmul_vector_size,
+            matmul_vector_type=matmul_vector_type,
+        )
 
 
 class TorchCompileBackend:
@@ -1586,7 +1627,11 @@ class TorchCompileBackend:
         )
 
 
-def make_default_torch_backend() -> TorchCompileBackend:
+def make_default_torch_backend(
+    *,
+    matmul_vector_size: int | None = None,
+    matmul_vector_type: str | None = None,
+) -> TorchCompileBackend:
     with contextlib.suppress(Exception):
         # Some builds do not eagerly expose `torch._inductor.lowering` as an
         # attribute. Inductor decompositions may access it via
@@ -1599,6 +1644,8 @@ def make_default_torch_backend() -> TorchCompileBackend:
     compiler = DynamoCompiler(
         primary_registry=tosa_ops_registry,
         aot_autograd_decomposition=inductor_decomp,
+        matmul_vector_size=matmul_vector_size,
+        matmul_vector_type=matmul_vector_type,
     )
     return TorchCompileBackend(compiler)
 
