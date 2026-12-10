@@ -20,6 +20,7 @@
 
 import buddy_mlir.ir as ir
 from buddy_mlir.dialects import arith, linalg, scf, tensor
+from buddy_mlir.dialects import complex as complex_dialect
 
 from ..graph import TensorDType
 
@@ -109,6 +110,128 @@ def splat_tensor_value(
 
     attr = ir.DenseElementsAttr.get_splat(tensor_type, element_attr)
     return arith.ConstantOp(tensor_type, attr).result
+
+
+def complex_splat_tensor_value(
+    shape: list[int],
+    element_type: ir.Type,
+    value,
+) -> ir.Value:
+    """Create a splat tensor for complex<f16>, complex<f32>, or complex<f64>."""
+    if 0 in shape and all(int(d) >= 0 for d in shape):
+        return tensor.EmptyOp(shape, element_type).result
+    cval = complex(value)
+    real_type = ir.ComplexType(element_type).element_type
+    re = arith.ConstantOp(
+        real_type, ir.FloatAttr.get(real_type, float(cval.real))
+    ).result
+    im = arith.ConstantOp(
+        real_type, ir.FloatAttr.get(real_type, float(cval.imag))
+    ).result
+    scalar = complex_dialect.CreateOp(element_type, re, im).result
+    empty = tensor.EmptyOp(shape, element_type).result
+    return linalg.fill(scalar, outs=[empty])
+
+
+def complex_matmul_generic(lhs: ir.Value, rhs: ir.Value) -> ir.Value:
+    """Compute 2D (M,K)@(K,N) or 3D (B,M,K)@(B,K,N) complex matrix multiply."""
+    lhs_ty = ir.RankedTensorType(lhs.type)
+    rhs_ty = ir.RankedTensorType(rhs.type)
+    lhs_shape = [int(d) for d in lhs_ty.shape]
+    rhs_shape = [int(d) for d in rhs_ty.shape]
+    elem_type = lhs_ty.element_type
+    rank = len(lhs_shape)
+    if rank == 2:
+        m, k = lhs_shape
+        _, n = rhs_shape
+        out_shape = [m, n]
+        d0 = ir.AffineDimExpr.get(0)
+        d1 = ir.AffineDimExpr.get(1)
+        d2 = ir.AffineDimExpr.get(2)
+        maps = [
+            ir.AffineMapAttr.get(ir.AffineMap.get(3, 0, [d0, d2])),
+            ir.AffineMapAttr.get(ir.AffineMap.get(3, 0, [d2, d1])),
+            ir.AffineMapAttr.get(ir.AffineMap.get(3, 0, [d0, d1])),
+        ]
+        iters = [
+            ir.Attribute.parse("#linalg.iterator_type<parallel>"),
+            ir.Attribute.parse("#linalg.iterator_type<parallel>"),
+            ir.Attribute.parse("#linalg.iterator_type<reduction>"),
+        ]
+    elif rank == 3:
+        b, m, k = lhs_shape
+        _, _, n = rhs_shape
+        out_shape = [b, m, n]
+        d0 = ir.AffineDimExpr.get(0)
+        d1 = ir.AffineDimExpr.get(1)
+        d2 = ir.AffineDimExpr.get(2)
+        d3 = ir.AffineDimExpr.get(3)
+        maps = [
+            ir.AffineMapAttr.get(ir.AffineMap.get(4, 0, [d0, d1, d3])),
+            ir.AffineMapAttr.get(ir.AffineMap.get(4, 0, [d0, d3, d2])),
+            ir.AffineMapAttr.get(ir.AffineMap.get(4, 0, [d0, d1, d2])),
+        ]
+        iters = [
+            ir.Attribute.parse("#linalg.iterator_type<parallel>"),
+            ir.Attribute.parse("#linalg.iterator_type<parallel>"),
+            ir.Attribute.parse("#linalg.iterator_type<parallel>"),
+            ir.Attribute.parse("#linalg.iterator_type<reduction>"),
+        ]
+    else:
+        raise ValueError(
+            f"complex_matmul_generic expects rank 2 or 3, got {rank}"
+        )
+
+    if 0 in out_shape:
+        return tensor.EmptyOp(out_shape, elem_type).result
+    zero_out = complex_splat_tensor_value(out_shape, elem_type, 0.0)
+    if k == 0:
+        return zero_out
+
+    out_ty = ir.RankedTensorType.get(out_shape, elem_type)
+    op = linalg.GenericOp(
+        [out_ty],
+        [lhs, rhs],
+        [zero_out],
+        ir.ArrayAttr.get(maps),
+        ir.ArrayAttr.get(iters),
+    )
+    block = op.regions[0].blocks.append(elem_type, elem_type, elem_type)
+    real_elem = ir.ComplexType(elem_type).element_type
+    is_f16 = str(real_elem) in ("f16", "bf16")
+    work_elem = ir.ComplexType.get(ir.F32Type.get()) if is_f16 else elem_type
+    with ir.InsertionPoint(block):
+        a, b_val, acc = (
+            block.arguments[0],
+            block.arguments[1],
+            block.arguments[2],
+        )
+        if is_f16:
+            f32 = ir.F32Type.get()
+
+            def _up(z):
+                return complex_dialect.CreateOp(
+                    work_elem,
+                    arith.ExtFOp(f32, complex_dialect.ReOp(z).result).result,
+                    arith.ExtFOp(f32, complex_dialect.ImOp(z).result).result,
+                ).result
+
+            prod = complex_dialect.MulOp(_up(a), _up(b_val)).result
+            summed = complex_dialect.AddOp(_up(acc), prod).result
+            res = complex_dialect.CreateOp(
+                elem_type,
+                arith.TruncFOp(
+                    real_elem, complex_dialect.ReOp(summed).result
+                ).result,
+                arith.TruncFOp(
+                    real_elem, complex_dialect.ImOp(summed).result
+                ).result,
+            ).result
+        else:
+            prod = complex_dialect.MulOp(a, b_val).result
+            res = complex_dialect.AddOp(acc, prod).result
+        linalg.YieldOp([res])
+    return op.result
 
 
 def mlir_element_type_get(type_name):

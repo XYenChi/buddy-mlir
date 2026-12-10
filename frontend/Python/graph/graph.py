@@ -802,6 +802,7 @@ class Graph:
             pm.add("convert-scf-to-openmp")
             pm.add("cse")
             pm.add("memref-expand")
+            pm.add("convert-complex-to-standard")
             pm.add("arith-expand")
             pm.add("convert-bufferization-to-memref")
             pm.add("convert-vector-to-llvm")

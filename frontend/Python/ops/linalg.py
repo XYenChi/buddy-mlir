@@ -56,6 +56,27 @@ from ._grid_sampler import (
 )
 from ._inter_area import upsample_inter_area2d
 from ._interpolation_backward import upsample_interpolation_backward
+from ._lapack import ldl_factor_ex, ldl_solve, linalg_eig
+from ._linalg_ext import (
+    bernoulli_ext_op,
+    binomial_op,
+    cholesky_ext_op,
+    cholesky_inverse_ext_op,
+    cholesky_solve_ext_op,
+    geqrf_op,
+    linalg_cholesky_ex_ext_op,
+    linalg_householder_product_op,
+    linalg_lu_factor_ex_ext_op,
+    linalg_lu_solve_ext_op,
+    linalg_qr_op,
+    multinomial_ext_op,
+    ormqr_op,
+    poisson_ext_op,
+    prod_ext_op,
+    sample_dirichlet_op,
+    standard_gamma_op,
+    unique_op,
+)
 from ._nearest_backward import upsample_nearest_backward
 from ._padding_backward import padding_backward
 from ._pool_conv_backward import (
@@ -211,8 +232,16 @@ def unsqueeze_op(
     if input_node is None:
         return
     axis = int(node.args[1])
-    input_shape = ir.RankedTensorType(input_node.type).shape
+    input_shape = list(ir.RankedTensorType(input_node.type).shape)
+    if axis < 0:
+        axis += len(input_shape) + 1
     input_shape.insert(axis, 1)
+    if isinstance(
+        ir.RankedTensorType(input_node.type).element_type, ir.ComplexType
+    ):
+        from .tosa import _reshape_or_extract_for_complex
+
+        return _reshape_or_extract_for_complex(input_node, input_shape)
 
     shape_ty = ir.Type.parse(f"!tosa.shape<{len(input_shape)}>")
     index_ty = ir.IndexType.get()
@@ -262,6 +291,12 @@ def view_op(
     for i, s in enumerate(output_shape):
         if s == -1:
             output_shape[i] = nums
+    if isinstance(
+        ir.RankedTensorType(input_node.type).element_type, ir.ComplexType
+    ):
+        from .tosa import _reshape_or_extract_for_complex
+
+        return _reshape_or_extract_for_complex(input_node, output_shape)
     shape_ty = ir.Type.parse(f"!tosa.shape<{len(output_shape)}>")
     index_ty = ir.IndexType.get()
     shape_val = tosa.ConstShapeOp(
@@ -356,6 +391,9 @@ def ones_op(
     """
     output_shape = list(node.args[0])
     dtype = node.tensor_meta["dtype"]
+    elem_type = mlir_element_type_get(dtype)
+    if isinstance(elem_type, ir.ComplexType):
+        return complex_splat_tensor_value(output_shape, elem_type, 1.0)
     element = mlir_element_attr_get(dtype, 1)
     tensor_type = ir.RankedTensorType.get(output_shape, element.type)
     attr = ir.DenseElementsAttr.get_splat(tensor_type, element)
@@ -385,6 +423,9 @@ def full_op(
     output_shape = list(node.args[0])
     value = node.args[1]
     dtype = node.tensor_meta["dtype"]
+    elem_type = mlir_element_type_get(dtype)
+    if isinstance(elem_type, ir.ComplexType):
+        return complex_splat_tensor_value(output_shape, elem_type, value)
     element = mlir_element_attr_get(dtype, value)
     tensor_type = ir.RankedTensorType.get(output_shape, element.type)
     attr = ir.DenseElementsAttr.get_splat(tensor_type, element)
@@ -1499,6 +1540,8 @@ def matmul_op(
     output_shape = [input1_shape[0], input2_shape[1]]
     dtype = node.tensor_meta["dtype"]
     mlir_dtype = mlir_element_type_get(dtype)
+    if isinstance(mlir_dtype, ir.ComplexType):
+        return complex_matmul_generic(input1, input2)
     generic_map = _safe_get_permutation([0, 1, 2])
     element = mlir_element_attr_get(dtype, 0.0)
     tensor_type = ir.RankedTensorType.get(output_shape, mlir_dtype)
@@ -2337,6 +2380,8 @@ def batch_matmul_op(
     output_shape = list(node.tensor_meta["shape"])
     dtype = node.tensor_meta["dtype"]
     mlir_dtype = mlir_element_type_get(dtype)
+    if isinstance(mlir_dtype, ir.ComplexType):
+        return complex_matmul_generic(input1, input2)
     element = mlir_element_attr_get(dtype, 0)
     zero_fill = zero_tensor_value(output_shape, mlir_dtype, element)
     op = linalg.batch_matmul(input1, input2, outs=[zero_fill])
@@ -2883,21 +2928,12 @@ def scalar_tensor_op(node: ScalarTensorOp, symbol_table):
     # A scalar captured from tensor data is already a rank-zero SSA tensor.
     if isinstance(node.args[0], str):
         return to_copy_op(node, symbol_table)
-    if dtype in (TensorDType.Complex64, TensorDType.Complex128):
-        np_dtype = (
-            numpy.complex64
-            if dtype == TensorDType.Complex64
-            else numpy.complex128
+    if isinstance(element_type, ir.ComplexType):
+        return complex_splat_tensor_value(
+            list(node.tensor_meta["shape"]), element_type, node.args[0]
         )
-        arr = numpy.full(
-            list(node.tensor_meta["shape"]),
-            complex(node.args[0]),
-            dtype=np_dtype,
-        )
-        attr = ir.DenseElementsAttr.get(arr, type=tensor_type)
-    else:
-        element_attr = mlir_element_attr_get(dtype, node.args[0])
-        attr = ir.DenseElementsAttr.get_splat(tensor_type, element_attr)
+    element_attr = mlir_element_attr_get(dtype, node.args[0])
+    attr = ir.DenseElementsAttr.get_splat(tensor_type, element_attr)
     op = arith.ConstantOp(tensor_type, attr)
 
     return op
@@ -11399,13 +11435,40 @@ def nonzero_op(
         ir.MemRefType.get(input_shape, input_dtype), input_tensor
     ).result
 
-    if _is_float_type(input_dtype):
+    if isinstance(input_dtype, ir.ComplexType):
+        real_type = input_dtype.element_type
+        zero_real = arith.ConstantOp(
+            real_type, ir.FloatAttr.get(real_type, 0.0)
+        ).result
+
+        def _is_nonzero(v: ir.Value) -> ir.Value:
+            re = complex_dialect.ReOp(v).result
+            im = complex_dialect.ImOp(v).result
+            return arith.OrIOp(
+                arith.CmpFOp(arith.CmpFPredicate.UNE, re, zero_real).result,
+                arith.CmpFOp(arith.CmpFPredicate.UNE, im, zero_real).result,
+            ).result
+
+    elif _is_float_type(input_dtype):
         zero_const = arith.ConstantOp(
             input_dtype, ir.FloatAttr.get(input_dtype, 0.0)
         ).result
 
         def _is_nonzero(v: ir.Value) -> ir.Value:
             return arith.CmpFOp(arith.CmpFPredicate.UNE, v, zero_const).result
+
+    elif isinstance(input_dtype, ir.IntegerType) and input_dtype.is_unsigned:
+        cmp_type = ir.IntegerType.get_signless(input_dtype.width)
+        zero_const = arith.ConstantOp(
+            cmp_type, ir.IntegerAttr.get(cmp_type, 0)
+        ).result
+
+        def _is_nonzero(v: ir.Value) -> ir.Value:
+            return arith.CmpIOp(
+                arith.CmpIPredicate.ne,
+                _integer_sign_cast(v, cmp_type),
+                zero_const,
+            ).result
 
     else:
         zero_const = arith.ConstantOp(
@@ -13056,6 +13119,7 @@ ops_registry = {
     "MedianOp": median_op,
     "NanMedianOp": nanmedian_op,
     "ModeOp": mode_op,
+    "ProdOp": prod_ext_op,
     "CumProdOp": cumprod_op,
     "KthValueOp": kthvalue_op,
     "MaxPool2dWithIndicesOp": max_pool2d_with_indices_op,
@@ -13115,13 +13179,27 @@ ops_registry = {
     "FftC2rOp": fft_r2c_op,
     "TriangularSolveOp": triangular_solve_op,
     "LinalgSolveTriangularOp": linalg_solve_triangular_op,
-    "CholeskyOp": cholesky_op,
-    "LinalgCholeskyExOp": linalg_cholesky_ex_op,
-    "CholeskySolveOp": cholesky_solve_op,
-    "CholeskyInverseOp": cholesky_inverse_op,
+    "CholeskyOp": cholesky_ext_op,
+    "LinalgCholeskyExOp": linalg_cholesky_ex_ext_op,
+    "CholeskySolveOp": cholesky_solve_ext_op,
+    "CholeskyInverseOp": cholesky_inverse_ext_op,
     "LinalgInvExOp": linalg_inv_ex_op,
     "LinalgLuOp": linalg_lu_op,
-    "LinalgLuFactorExOp": linalg_lu_factor_ex_op,
-    "LinalgLuSolveOp": linalg_lu_solve_op,
+    "LinalgLuFactorExOp": linalg_lu_factor_ex_ext_op,
+    "LinalgLuSolveOp": linalg_lu_solve_ext_op,
     "LuUnpackOp": lu_unpack_op,
+    "GeqrfOp": geqrf_op,
+    "LinalgHouseholderProductOp": linalg_householder_product_op,
+    "OrmqrOp": ormqr_op,
+    "LinalgQrOp": linalg_qr_op,
+    "LinalgLdlFactorExOp": ldl_factor_ex,
+    "LinalgLdlSolveOp": ldl_solve,
+    "LinalgEigOp": linalg_eig,
+    "UniqueOp": unique_op,
+    "StandardGammaOp": standard_gamma_op,
+    "SampleDirichletOp": sample_dirichlet_op,
+    "BinomialOp": binomial_op,
+    "PoissonOp": poisson_ext_op,
+    "MultinomialOp": multinomial_ext_op,
+    "BernoulliOp": bernoulli_ext_op,
 }

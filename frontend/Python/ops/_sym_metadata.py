@@ -23,7 +23,7 @@ import operator
 
 import buddy_mlir.ir as ir
 import torch
-from buddy_mlir.dialects import arith
+from buddy_mlir.dialects import arith, bufferization, memref, tensor
 
 
 def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -91,11 +91,30 @@ def _scalar_i1_const(value: bool):
     return arith.ConstantOp(result_type, attr)
 
 
+def _dynamic_dim_i64(input_tensor, dim: int):
+    input_type = ir.RankedTensorType(input_tensor.type)
+    index_type = ir.IndexType.get()
+    dim_index = arith.ConstantOp(index_type, int(dim)).result
+    memref_type = ir.MemRefType.get(
+        list(input_type.shape), input_type.element_type
+    )
+    input_memref = bufferization.ToBufferOp(memref_type, input_tensor).result
+    size_index = memref.DimOp(input_memref, dim_index).result
+    i64_type = ir.IntegerType.get_signless(64)
+    return arith.IndexCastOp(i64_type, size_index).result
+
+
 def sym_size_op(node, symbol_table):
     """Lower aten.sym_size.int to a rank-0 i64 tensor."""
-    _, shape, _, _ = _resolve_sym_input_layout(node, symbol_table)
+    input_tensor, shape, _, _ = _resolve_sym_input_layout(node, symbol_table)
     dim = _normalize_dim(node.args[1], len(shape))
-    return _scalar_i64_const(shape[dim])
+    if shape[dim] >= 0 and not ir.ShapedType.is_dynamic_size(shape[dim]):
+        return _scalar_i64_const(shape[dim])
+    i64_type = ir.IntegerType.get_signless(64)
+    result_type = ir.RankedTensorType.get([], i64_type)
+    return tensor.FromElementsOp(
+        result_type, [_dynamic_dim_i64(input_tensor, dim)]
+    )
 
 
 def sym_stride_op(node, symbol_table):
@@ -107,9 +126,22 @@ def sym_stride_op(node, symbol_table):
 
 def sym_numel_op(node, symbol_table):
     """Lower aten.sym_numel.default to a rank-0 i64 tensor."""
-    _, shape, _, _ = _resolve_sym_input_layout(node, symbol_table)
-    numel = functools.reduce(operator.mul, shape, 1)
-    return _scalar_i64_const(numel)
+    input_tensor, shape, _, _ = _resolve_sym_input_layout(node, symbol_table)
+    if all(d >= 0 and not ir.ShapedType.is_dynamic_size(d) for d in shape):
+        numel = functools.reduce(operator.mul, shape, 1)
+        return _scalar_i64_const(numel)
+    i64_type = ir.IntegerType.get_signless(64)
+    acc = arith.ConstantOp(i64_type, ir.IntegerAttr.get(i64_type, 1)).result
+    for idx, d in enumerate(shape):
+        if d >= 0 and not ir.ShapedType.is_dynamic_size(d):
+            term = arith.ConstantOp(
+                i64_type, ir.IntegerAttr.get(i64_type, int(d))
+            ).result
+        else:
+            term = _dynamic_dim_i64(input_tensor, idx)
+        acc = arith.MulIOp(acc, term).result
+    result_type = ir.RankedTensorType.get([], i64_type)
+    return tensor.FromElementsOp(result_type, [acc])
 
 
 def sym_storage_offset_op(node, symbol_table):

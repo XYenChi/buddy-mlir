@@ -34,6 +34,7 @@ from .grouped_mm import grouped_mm
 from .histogram_decompositions import HISTOGRAM_DECOMPOSITIONS
 from .kaiser_decompositions import kaiser_decompositions
 from .legacy_decompositions import LEGACY_DECOMPOSITIONS
+from .linalg_decompositions import register_linalg_decompositions
 from .optimizer_decompositions import optimizer_decompositions
 from .range_decompositions import LOGSPACE_DECOMPOSITIONS
 from .spatial_decompositions import (
@@ -409,6 +410,8 @@ def default_decompositions(overrides=None):
     decompositions.update(kaiser_decompositions())
     decompositions.update(LOGSPACE_DECOMPOSITIONS)
     decompositions.update(HISTOGRAM_DECOMPOSITIONS)
+    linalg_table = register_linalg_decompositions({})
+    decompositions.update(linalg_table)
     for upstream_name in (
         "_unsafe_masked_index_put_accumulate",
         "_euclidean_dist",
@@ -453,10 +456,35 @@ def default_decompositions(overrides=None):
         native_defaults = [
             *LOGSPACE_DECOMPOSITIONS,
             *HISTOGRAM_DECOMPOSITIONS,
+            *linalg_table,
         ]
         for name, overloads in (
             ("searchsorted", ("Scalar", "Scalar_out")),
             ("bucketize", ("Scalar",)),
+            (
+                "bernoulli",
+                ("default", "out", "p", "Tensor", "Tensor_out", "float_out"),
+            ),
+            ("bernoulli_", ("Tensor", "float")),
+            ("_standard_gamma", ("default", "out")),
+            ("_sample_dirichlet", ("default", "out")),
+            ("binomial", ("default", "out")),
+            ("poisson", ("default", "out")),
+            ("multinomial", ("default", "out")),
+            ("linalg_ldl_factor_ex", ("default",)),
+            ("linalg_ldl_solve", ("default",)),
+            ("linalg_eig", ("default",)),
+            ("linalg_eigvals", ("default",)),
+            ("geqrf", ("default",)),
+            ("ormqr", ("default",)),
+            ("linalg_householder_product", ("default",)),
+            ("linalg_qr", ("default",)),
+            ("cholesky", ("default", "out")),
+            ("linalg_cholesky_ex", ("default",)),
+            ("cholesky_solve", ("default",)),
+            ("cholesky_inverse", ("default",)),
+            ("linalg_lu_factor_ex", ("default",)),
+            ("linalg_lu_solve", ("default", "out")),
             *_NATIVE_OVERRIDDEN_INDUCTOR_TARGETS,
         ):
             for ov in overloads:

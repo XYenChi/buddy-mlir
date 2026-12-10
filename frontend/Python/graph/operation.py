@@ -3778,3 +3778,91 @@ class PdistBackwardOp(Op):
     def __init__(self) -> None:
         super().__init__()
         self._op_type = OpType.ReduceType
+
+
+class GeqrfOp(Op):
+    """Householder QR factorization returning packed QR and reflectors tau."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class LinalgHouseholderProductOp(Op):
+    """Materialize Q from packed Householder reflectors and tau."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class OrmqrOp(Op):
+    """Multiply a matrix by an implicit Householder Q factor."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class LinalgQrOp(Op):
+    """Full, reduced, or R-only QR factorization."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class LinalgLdlFactorExOp(Op):
+    """Bunch-Kaufman LDL^T / LDL^H factorization with error info."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class LinalgLdlSolveOp(Op):
+    """Linear system solve using Bunch-Kaufman LDL factors."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class LinalgEigOp(Op):
+    """Nonsymmetric eigenvalue and eigenvector decomposition."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class UniqueOp(Op):
+    """Data-dependent unique elements, inverse indices, and counts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class StandardGammaOp(Op):
+    """Sample from standard Gamma(alpha, 1) using the CPU generator."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class SampleDirichletOp(Op):
+    """Sample from Dirichlet(alpha) using the CPU generator."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class BinomialOp(Op):
+    """Sample from Binomial(count, prob) using the CPU generator."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable

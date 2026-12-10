@@ -53,6 +53,10 @@ from .amp_decompositions import (
     restore_amp_output_strides,
 )
 from .bce_out import compile_bce_out_fx
+from .dynamic_tensor_results import (
+    prepare_dynamic_tensor_results,
+    restore_dynamic_tensor_results,
+)
 from .foreach_decompositions import prepare_pre_aot_foreach_graph
 from .graph import DeviceType, Graph, NodeType, TensorDType
 from .graph.operation import *
@@ -64,6 +68,7 @@ from .graph.transform import (
 )
 from .histogram_decompositions import prepare_histogram_assertions
 from .legacy_decompositions import _compute_linear_combination_accumulating_out
+from .linalg_decompositions import _linalg_check_errors, _narrow_tensor
 from .ops import _cpu_random
 from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
@@ -161,9 +166,43 @@ def _quantile_q(node):
     return None
 
 
+def _linalg_ldl_factor_ex_checked(
+    self: torch.Tensor, *, hermitian: bool = False, check_errors: bool = False
+):
+    ld, piv, info = torch.ops.aten.linalg_ldl_factor_ex.default(
+        self, hermitian=hermitian, check_errors=False
+    )
+    if check_errors:
+        _linalg_check_errors(info, "linalg.ldl_factor_ex")
+    return ld, piv, info
+
+
+def _linalg_cholesky_ex_checked(
+    self: torch.Tensor, *, upper: bool = False, check_errors: bool = False
+):
+    factor, info = torch.ops.aten.linalg_cholesky_ex.default(
+        self, upper=upper, check_errors=False
+    )
+    if check_errors:
+        _linalg_check_errors(info, "linalg.cholesky_ex")
+    return factor, info
+
+
+def _linalg_lu_factor_ex_checked(
+    A: torch.Tensor, *, pivot: bool = True, check_errors: bool = False
+):
+    lu, piv, info = torch.ops.aten.linalg_lu_factor_ex.default(
+        A, pivot=pivot, check_errors=False
+    )
+    if check_errors:
+        _linalg_check_errors(info, "linalg.lu_factor_ex")
+    return lu, piv, info
+
+
 def _prepare_builtin_graph(gm):
     """Keep out and assertion contracts across AOT functionalization."""
     replacements = {}
+    method_to_function = set()
     assertions = set()
     quantiles = set()
     assert_async_targets = {
@@ -183,9 +222,61 @@ def _prepare_builtin_graph(gm):
         None,
     )
     ldexp_out = getattr(getattr(torch.ops.aten, "ldexp", None), "out", None)
+    narrow_targets = {
+        t
+        for t in (
+            getattr(torch, "narrow", None),
+            getattr(getattr(torch.ops.aten, "narrow", None), "Tensor", None),
+        )
+        if t is not None
+    }
+    ldl_ex_targets = {
+        t
+        for t in (
+            getattr(torch.linalg, "ldl_factor_ex", None),
+            getattr(
+                getattr(torch.ops.aten, "linalg_ldl_factor_ex", None),
+                "default",
+                None,
+            ),
+        )
+        if t is not None
+    }
+    chol_ex_targets = {
+        t
+        for t in (
+            getattr(torch.linalg, "cholesky_ex", None),
+            getattr(
+                getattr(torch.ops.aten, "linalg_cholesky_ex", None),
+                "default",
+                None,
+            ),
+        )
+        if t is not None
+    }
+    lu_ex_targets = {
+        t
+        for t in (
+            getattr(torch.linalg, "lu_factor_ex", None),
+            getattr(
+                getattr(torch.ops.aten, "linalg_lu_factor_ex", None),
+                "default",
+                None,
+            ),
+        )
+        if t is not None
+    }
     for node in gm.graph.nodes:
         if _quantile_q(node) is not None:
             quantiles.add(node.name)
+        if node.op == "call_method" and node.target == "narrow":
+            start_arg = (
+                node.args[2] if len(node.args) > 2 else node.kwargs.get("start")
+            )
+            if isinstance(_fx_example_value(start_arg), torch.Tensor):
+                replacements[node.name] = _narrow_tensor
+                method_to_function.add(node.name)
+            continue
         if node.op != "call_function":
             continue
         if node.target in assert_async_targets:
@@ -207,6 +298,33 @@ def _prepare_builtin_graph(gm):
                 and base_dtype != out_dtype
             ):
                 replacements[node.name] = _ldexp_promoted_out
+        elif node.target in narrow_targets:
+            start_arg = (
+                node.args[2] if len(node.args) > 2 else node.kwargs.get("start")
+            )
+            if isinstance(_fx_example_value(start_arg), torch.Tensor):
+                replacements[node.name] = _narrow_tensor
+        elif (
+            node.target in ldl_ex_targets
+            and node.kwargs.get("check_errors", False) is True
+            and "LD" not in node.kwargs
+            and "out" not in node.kwargs
+        ):
+            replacements[node.name] = _linalg_ldl_factor_ex_checked
+        elif (
+            node.target in chol_ex_targets
+            and node.kwargs.get("check_errors", False) is True
+            and "L" not in node.kwargs
+            and "out" not in node.kwargs
+        ):
+            replacements[node.name] = _linalg_cholesky_ex_checked
+        elif (
+            node.target in lu_ex_targets
+            and node.kwargs.get("check_errors", False) is True
+            and "LU" not in node.kwargs
+            and "out" not in node.kwargs
+        ):
+            replacements[node.name] = _linalg_lu_factor_ex_checked
 
     if not (replacements or assertions or quantiles):
         return gm
@@ -214,6 +332,8 @@ def _prepare_builtin_graph(gm):
     aten = torch.ops.aten
     for node in list(graph.nodes):
         if node.name in replacements:
+            if node.name in method_to_function:
+                node.op = "call_function"
             node.target = replacements[node.name]
         if node.name in assertions:
             argument = node.args[0] if node.args else node.kwargs["self"]
@@ -416,6 +536,7 @@ def _install_buddy_sym_metadata_handlers() -> None:
             get_fake_value,
             set_example_value,
         )
+        from torch._dynamo.variables.functions import UserFunctionVariable
         from torch._dynamo.variables.tensor import (
             SymNodeVariable,
             TensorVariable,
@@ -482,6 +603,49 @@ def _install_buddy_sym_metadata_handlers() -> None:
             handlers[op_overload] = _make_handler(
                 op_overload, handlers.get(op_overload)
             )
+
+        def _make_narrow_handler(orig_handler):
+            def _narrow_handler(self_, tx, *args, **kwargs):
+                start_vt = args[2] if len(args) > 2 else kwargs.get("start")
+                if (
+                    _is_buddy_compiler_tx(tx)
+                    and args
+                    and _is_tensor_vt(args[0])
+                    and start_vt is not None
+                    and _is_tensor_vt(start_vt)
+                ):
+                    return UserFunctionVariable(_narrow_tensor).call_function(
+                        tx, list(args), kwargs
+                    )
+                return (
+                    orig_handler(self_, tx, *args, **kwargs)
+                    if orig_handler is not None
+                    else None
+                )
+
+            return _narrow_handler
+
+        for narrow_target in (
+            getattr(torch, "narrow", None),
+            getattr(getattr(torch.ops.aten, "narrow", None), "Tensor", None),
+        ):
+            if narrow_target is not None:
+                handlers[narrow_target] = _make_narrow_handler(
+                    handlers.get(narrow_target)
+                )
+
+        orig_call_method = TensorVariable.call_method
+
+        def _buddy_tensor_call_method(self_, tx, name, args, kwargs):
+            if name == "narrow" and _is_buddy_compiler_tx(tx):
+                start_vt = args[1] if len(args) > 1 else kwargs.get("start")
+                if start_vt is not None and _is_tensor_vt(start_vt):
+                    return UserFunctionVariable(_narrow_tensor).call_function(
+                        tx, [self_, *args], kwargs
+                    )
+            return orig_call_method(self_, tx, name, args, kwargs)
+
+        TensorVariable.call_method = _buddy_tensor_call_method
         _BUDDY_SYM_HANDLERS_INSTALLED = True
 
 
@@ -507,6 +671,7 @@ class DynamoCompiler:
         verbose_path: str | os.PathLike | None = None,
         enable_external_calls: bool = False,
         capture_scalar_outputs: bool = False,
+        capture_dynamic_output_shape_ops: bool | None = None,
         trace: _TraceConfig | None = None,
     ) -> None:
         """
@@ -542,6 +707,10 @@ class DynamoCompiler:
         _install_buddy_sym_metadata_handlers()
         dynamo.reset()
         dynamo.config.capture_scalar_outputs = capture_scalar_outputs
+        if capture_dynamic_output_shape_ops is not None:
+            dynamo.config.capture_dynamic_output_shape_ops = (
+                capture_dynamic_output_shape_ops
+            )
         # Initialize the attributes.
         if primary_registry is None:
             primary_registry = {}
@@ -607,11 +776,27 @@ class DynamoCompiler:
             "_philox_key_fold_in.default": PhiloxKeyFoldOp,
             "_philox_key_fold_in.Tensor": PhiloxKeyFoldTensorOp,
             "_philox_uniform.Tensor": PhiloxUniformOp,
+            "_philox_uniform.Tensor_out": PhiloxUniformOp,
             "_philox_uniform.default": PhiloxUniformOp,
+            "_philox_uniform.out": PhiloxUniformOp,
+            "_philox_uniform_.default": PhiloxUniformOp,
+            "_philox_uniform_.Tensor": PhiloxUniformOp,
             "_philox_normal.default": PhiloxNormalOp,
+            "_philox_normal.out": PhiloxNormalOp,
+            "_philox_normal_.default": PhiloxNormalOp,
             "_philox_randint.default": PhiloxRandintOp,
+            "_philox_randint.out": PhiloxRandintOp,
+            "_philox_randint_.default": PhiloxRandintOp,
             "linalg_polar.default": LinalgPolarOp,
             "linalg_matrix_sqrth.default": MatrixSqrthOp,
+            "geqrf.default": GeqrfOp,
+            "linalg_householder_product.default": LinalgHouseholderProductOp,
+            "ormqr.default": OrmqrOp,
+            "linalg_qr.default": LinalgQrOp,
+            "linalg_ldl_factor_ex.default": LinalgLdlFactorExOp,
+            "linalg_ldl_solve.default": LinalgLdlSolveOp,
+            "linalg_eig.default": LinalgEigOp,
+            "linalg_eigvals.default": LinalgEigOp,
             "_upsample_inter_area2d.default": InterArea2dOp,
             "_upsample_inter_area2d.vec": InterArea2dOp,
             "_upsample_inter_area2d.out": InterArea2dOp,
@@ -944,8 +1129,19 @@ class DynamoCompiler:
             "cauchy.out": CauchyOp,
             "cauchy_.default": CauchyOp,
             "bernoulli.Tensor": BernoulliOp,
+            "bernoulli.Tensor_out": BernoulliOp,
             "bernoulli.default": BernoulliOp,
+            "bernoulli.out": BernoulliOp,
             "bernoulli.p": BernoulliOp,
+            "bernoulli.float_out": BernoulliOp,
+            "bernoulli_.Tensor": BernoulliOp,
+            "bernoulli_.float": BernoulliOp,
+            "_standard_gamma.default": StandardGammaOp,
+            "_standard_gamma.out": StandardGammaOp,
+            "_sample_dirichlet.default": SampleDirichletOp,
+            "_sample_dirichlet.out": SampleDirichletOp,
+            "binomial.default": BinomialOp,
+            "binomial.out": BinomialOp,
             "topk.default": TopkOp,
             "moe_experts.default": MoEExpertsOp,
             "unbind.int": UnbindOp,
@@ -1188,8 +1384,18 @@ class DynamoCompiler:
             "split_with_sizes.default": SplitWithSizesOp,
             "max.dim": MaxDimOp,
             "nonzero.default": NonzeroOp,
+            "nonzero.out": NonzeroOp,
+            "argwhere.default": NonzeroOp,
             "masked_select.default": MaskedSelectOp,
             "masked_select.out": MaskedSelectOp,
+            "_unique.default": UniqueOp,
+            "_unique.out": UniqueOp,
+            "_unique2.default": UniqueOp,
+            "_unique2.out": UniqueOp,
+            "unique_dim.default": UniqueOp,
+            "unique_dim.out": UniqueOp,
+            "unique_consecutive.default": UniqueOp,
+            "unique_consecutive.out": UniqueOp,
             # Standard deviation operations
             "std.default": StdDefaultOp,
             "std.dim": StdDimOp,
@@ -1303,7 +1509,7 @@ class DynamoCompiler:
         # Named dimensions and cholesky were removed after PyTorch 2.10.
         # Keep the corresponding import paths while their schemas exist.
         for packet, overloads, op_class in (
-            ("cholesky", ("default",), CholeskyOp),
+            ("cholesky", ("default", "out"), CholeskyOp),
             ("kthvalue", ("dimname", "dimname_out"), KthValueOp),
             ("logcumsumexp", ("dimname", "dimname_out"), LogCumsumExpOp),
             ("median", ("names_dim", "names_dim_values"), MedianOp),
@@ -1575,6 +1781,29 @@ class DynamoCompiler:
         prepared = prepare_histogram_assertions(
             _prepare_builtin_graph(gm), self._aot_autograd_decomposition
         )
+        dynamic_region = prepare_dynamic_tensor_results(prepared, inputs)
+        if dynamic_region is not None:
+            (
+                dynamic_gm,
+                scalar_slots,
+                index_slots,
+                out_copy_slots,
+                out_kind,
+                user_arity,
+            ) = dynamic_region
+            compiled = self._compile_prepared_fx(
+                dynamic_gm, inputs, return_type, already_functional=True
+            )
+            if return_type == "eager":
+                return compiled
+            return restore_dynamic_tensor_results(
+                compiled,
+                scalar_slots,
+                index_slots,
+                out_copy_slots,
+                out_kind,
+                user_arity,
+            )
         return self._compile_prepared_fx(prepared, inputs, return_type)
 
     def _compile_prepared_fx(
@@ -1638,6 +1867,108 @@ class DynamoCompiler:
                 guard_bool,
                 guard_int,
             )
+
+            _orig_gm = _gm
+            token_placeholders = set()
+            if any(
+                n.op == "call_function"
+                and getattr(n.target, "__name__", "") == "with_effects"
+                for n in _gm.graph.nodes
+            ):
+                from torch.fx.passes.shape_prop import _extract_tensor_metadata
+
+                work_graph = copy.deepcopy(_gm.graph)
+                check_errors_op = getattr(
+                    getattr(torch.ops.aten, "_linalg_check_errors", None),
+                    "default",
+                    None,
+                )
+                for node in list(work_graph.nodes):
+                    if (
+                        node.op != "call_function"
+                        or getattr(node.target, "__name__", "")
+                        != "with_effects"
+                    ):
+                        continue
+                    if (
+                        len(node.args) < 3
+                        or check_errors_op is None
+                        or node.args[1] is not check_errors_op
+                    ):
+                        op_arg = node.args[1] if len(node.args) > 1 else None
+                        raise NotImplementedError(
+                            f"Unsupported with_effects op: {op_arg}"
+                        )
+                    tok_in = node.args[0]
+                    if (
+                        isinstance(tok_in, torch.fx.Node)
+                        and tok_in.op == "placeholder"
+                    ):
+                        token_placeholders.add(tok_in)
+                    info_node = node.args[2]
+                    prefix = (
+                        str(node.args[3]) if len(node.args) > 3 else "linalg"
+                    )
+                    info_val = (
+                        info_node.meta.get(
+                            "val", info_node.meta.get("example_value")
+                        )
+                        if isinstance(info_node, torch.fx.Node)
+                        else None
+                    )
+                    if isinstance(info_val, torch.Tensor):
+                        eq_val = info_val.new_empty(
+                            info_val.shape, dtype=torch.bool
+                        )
+                        all_val = info_val.new_empty((), dtype=torch.bool)
+                    else:
+                        info_tm = (
+                            info_node.meta.get("tensor_meta")
+                            if isinstance(info_node, torch.fx.Node)
+                            else None
+                        )
+                        info_shape = (
+                            tuple(info_tm.shape) if info_tm is not None else ()
+                        )
+                        eq_val = torch.empty(
+                            info_shape, dtype=torch.bool, device="meta"
+                        )
+                        all_val = torch.empty(
+                            (), dtype=torch.bool, device="meta"
+                        )
+                    with work_graph.inserting_before(node):
+                        eq_node = work_graph.call_function(
+                            torch.ops.aten.eq.Scalar, (info_node, 0)
+                        )
+                        eq_node.meta["val"] = eq_val
+                        eq_node.meta["tensor_meta"] = _extract_tensor_metadata(
+                            eq_val
+                        )
+                        all_node = work_graph.call_function(
+                            torch.ops.aten.all.default, (eq_node,)
+                        )
+                        all_node.meta["val"] = all_val
+                        all_node.meta["tensor_meta"] = _extract_tensor_metadata(
+                            all_val
+                        )
+                        work_graph.call_function(
+                            torch.ops.aten._assert_async.msg,
+                            (
+                                all_node,
+                                f"{prefix}: The factorization could not be completed because the input is not invertible.",
+                            ),
+                        )
+                    for user in list(node.users):
+                        if (
+                            user.op == "call_function"
+                            and user.target is operator.getitem
+                            and len(user.args) >= 2
+                        ):
+                            replacement = tok_in if user.args[1] == 0 else None
+                            user.replace_all_uses_with(replacement)
+                            work_graph.erase_node(user)
+                    work_graph.erase_node(node)
+                _gm = torch.fx.GraphModule(_orig_gm, work_graph)
 
             sym_metadata_inputs = {
                 n.args[0]
@@ -1715,7 +2046,11 @@ class DynamoCompiler:
             scalar_substitutions = {}
             elided_scalar_nodes = set()
             for i, (node, value) in enumerate(zip(placeholders, _inputs)):
-                if isinstance(value, torch.SymInt):
+                if node in token_placeholders:
+                    scalar_positions.add(i)
+                    elided_scalar_nodes.add(node)
+                    scalar_substitutions[node] = None
+                elif isinstance(value, torch.SymInt):
                     scalar_positions.add(i)
                     elided_scalar_nodes.add(node)
                     if node.users:
@@ -1783,15 +2118,32 @@ class DynamoCompiler:
                 self._verbose_path,
                 self._enable_external_calls,
             )
+            non_token_ph_indices = [
+                idx
+                for idx, ph in enumerate(placeholders)
+                if ph not in token_placeholders
+            ]
             graph._params_ref = params_flat
             graph._runtime_inputs_ref = [
-                inputs[i] for i in inputs_pos if i not in scalar_positions
+                inputs[i]
+                for i in inputs_pos
+                if (
+                    non_token_ph_indices[i]
+                    if i < len(non_token_ph_indices)
+                    else i
+                )
+                not in scalar_positions
             ]
             param_nodes = []
             buffers_nodes = []
             input_nodes = []
             other_nodes = []
             all_nodes = list(_gm.graph.nodes)
+            token_node_indices = {
+                idx
+                for idx, n in enumerate(all_nodes)
+                if n in token_placeholders
+            }
             # ===--------------------------------------------------
             # 2. Second traverse the graph
             # collect each type of nodes into the corresponding list.
@@ -1799,11 +2151,16 @@ class DynamoCompiler:
             for i, node in enumerate(all_nodes):
                 if node in elided_scalar_nodes or i in scalar_positions:
                     continue
-                if i in params_pos:
+                orig_i = (
+                    i - sum(1 for ti in token_node_indices if ti < i)
+                    if token_node_indices
+                    else i
+                )
+                if orig_i in params_pos:
                     param_nodes.append(node)
-                elif i in buffers_pos:
+                elif orig_i in buffers_pos:
                     buffers_nodes.append(node)
-                elif i in inputs_pos:
+                elif orig_i in inputs_pos:
                     input_nodes.append(node)
                 else:
                     other_nodes.append(node)
@@ -1966,7 +2323,9 @@ class DynamoCompiler:
                             )
                     else:
                         tensor_meta = gm_node.meta.get("tensor_meta")
-                        val = gm_node.meta.get("val")
+                        val = gm_node.meta.get(
+                            "val", gm_node.meta.get("example_value")
+                        )
                         schema = getattr(gm_node.target, "_schema", None)
                         if isinstance(val, (list, tuple)):
                             if len(val) == 0:
@@ -2022,7 +2381,18 @@ class DynamoCompiler:
                             ),
                         )
                         if isinstance(
-                            buddy_node, (RandOp, RandnOp, RandpermOp)
+                            buddy_node,
+                            (
+                                RandOp,
+                                RandnOp,
+                                RandpermOp,
+                                StandardGammaOp,
+                                SampleDirichletOp,
+                                BinomialOp,
+                                PoissonOp,
+                                MultinomialOp,
+                                BernoulliOp,
+                            ),
                         ):
                             buddy_node._native_cpu_rng = return_type == "buddy"
                         buddy_node._torch_op = str(gm_node.target.__name__)
@@ -2060,6 +2430,7 @@ class DynamoCompiler:
             output_memory_formats = {}
             uninitialized = set()
             scalar_output_casters = {}
+            dynamic_index_outputs = set()
             for index, node in enumerate(tensor_outputs):
                 caster = _scalar_output_caster(node)
                 if caster is not None:
@@ -2085,19 +2456,35 @@ class DynamoCompiler:
                         )
                 schema = getattr(node.target, "_schema", None)
                 if schema is not None and schema.name in (
+                    "aten::nonzero",
+                    "aten::argwhere",
+                ):
+                    dynamic_index_outputs.add(index)
+                if schema is not None and schema.name in (
                     "aten::clone",
                     "aten::empty_strided",
                     "aten::_upsample_inter_area2d",
                     "aten::_upsample_bilinear2d_aa",
                     "aten::_upsample_bicubic2d_aa",
                     "aten::_upsample_lanczos2d_aa",
+                    "aten::_philox_uniform",
+                    "aten::_philox_normal",
+                    "aten::_philox_randint",
                 ):
                     if schema.name == "aten::empty_strided":
                         uninitialized.add(index)
-                    output_strides[index] = tuple(
-                        int(stride)
-                        for stride in node.meta["tensor_meta"].stride
+                    tmeta = node.meta.get("tensor_meta")
+                    raw_stride = (
+                        tmeta.stride()
+                        if isinstance(tmeta, torch.Tensor)
+                        else getattr(tmeta, "stride", None)
                     )
+                    if raw_stride is not None and not any(
+                        free_unbacked_symbols(s) for s in raw_stride
+                    ):
+                        output_strides[index] = tuple(
+                            int(stride) for stride in raw_stride
+                        )
 
             graph._scalar_positions = scalar_positions
             graph._tensor_outputs_count = len(tensor_outputs)
@@ -2109,10 +2496,11 @@ class DynamoCompiler:
             graph._output_memory_formats = output_memory_formats
             graph._uninitialized_outputs = uninitialized
             graph._scalar_output_casters = scalar_output_casters
+            graph._dynamic_index_outputs = dynamic_index_outputs
             self._imported_graphs.append(graph)
             self._imported_params[graph] = params_flat
             if return_type == "eager":
-                return _gm.forward
+                return _orig_gm.forward
             if return_type == "buddy":
                 exec_list = (
                     self._dynamo_run_for_graph(graph)
@@ -2145,6 +2533,9 @@ class DynamoCompiler:
             raise ValueError(
                 f"Unsupported return_type={return_type!r}; expected 'eager' or 'buddy'."
             )
+
+        if already_functional:
+            return _compiler(gm, inputs)
 
         gm_output = next(
             (n for n in gm.graph.nodes if n.op == "output"),
@@ -2226,8 +2617,6 @@ class DynamoCompiler:
                 return lambda *args: list(compiled(*args))
             return compiled
 
-        if already_functional:
-            return _compiler(gm, inputs)
         return aot_module_simplified(
             gm,
             inputs,
@@ -2451,8 +2840,13 @@ class DynamoCompiler:
         def external_library(name):
             # CMake places runtime libraries alongside python_packages; the
             # wheel stages the same files under the sibling buddy_tools package.
-            root = Path(path_prefix).parents[1]
             filename = name + lib_extension
+            env_dir = os.environ.get("BUDDY_EXTERNAL_LIB_DIR")
+            if env_dir:
+                env_library = Path(env_dir) / filename
+                if env_library.is_file():
+                    return str(env_library)
+            root = Path(path_prefix).parents[1]
             build_library = root.parent / "lib" / filename
             wheel_library = root / "buddy_tools" / "lib" / filename
             return str(
@@ -2461,12 +2855,22 @@ class DynamoCompiler:
 
         read_lapack_status = None
         if any(
-            isinstance(n, (MatrixSqrthOp, LinalgPolarOp)) for n in graph.body
+            isinstance(
+                n,
+                (
+                    MatrixSqrthOp,
+                    LinalgPolarOp,
+                    LinalgLdlFactorExOp,
+                    LinalgLdlSolveOp,
+                    LinalgEigOp,
+                ),
+            )
+            for n in graph.body
         ):
             library = external_library("libbuddy_external_lapack")
             if not os.path.isfile(library):
                 raise RuntimeError(
-                    "Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth and linalg_polar"
+                    "Build buddy_external_lapack with LP64 LAPACK for LAPACK ops"
                 )
             shared_libs.append(library)
             read_lapack_status = ctypes.CDLL(library).buddy_take_lapack_info
@@ -2507,9 +2911,10 @@ class DynamoCompiler:
             """
 
             def _tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
-                if tensor.device.type != "cpu":
-                    tensor = tensor.cpu()
-                tensor = tensor.contiguous()
+                # Clone onto contiguous CPU storage before calling .numpy() so
+                # PyTorch never marks the caller's storage (including 0-element
+                # out= buffers) permanently non-resizable.
+                tensor = tensor.detach().to(device="cpu").contiguous().clone()
                 if tensor.dtype == torch.bfloat16:
                     # NumPy transports BF16 memrefs as raw 16-bit words.
                     tensor = tensor.view(torch.uint16)
@@ -2526,7 +2931,6 @@ class DynamoCompiler:
             input_slots = []
             for tensor in args:
                 npy = _tensor_to_numpy(tensor)
-                npy = np.array(npy, copy=True)
                 input_arrays.append(npy)
                 desc = rt.get_ranked_memref_descriptor(npy)
                 input_descs.append(desc)
@@ -2597,6 +3001,12 @@ class DynamoCompiler:
         uninitialized = getattr(graph, "_uninitialized_outputs", set())
         scalar_casters = getattr(graph, "_scalar_output_casters", {})
         non_tensor_outputs = getattr(graph, "_non_tensor_outputs", {})
+        dynamic_index_outputs = getattr(graph, "_dynamic_index_outputs", set())
+        for index in dynamic_index_outputs:
+            out = outs[index]
+            stride = (1, 1 if out.shape == (1, 0) else out.shape[0])
+            if out.stride() != stride:
+                outs[index] = out.T.contiguous().as_strided(out.shape, stride)
         for index, stride in output_strides.items():
             out = outs[index]
             if out.stride() != stride:

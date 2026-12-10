@@ -403,6 +403,58 @@ def _normalize_binary_operator_shape(shp1, shp2):
     return shp1, shp2
 
 
+def _gen_complex_binary_op(
+    input1,
+    input2,
+    output_shape: list[int],
+    result_element_type: ir.Type,
+    scalar_fn,
+):
+    if 0 in output_shape and all(extent >= 0 for extent in output_shape):
+        return tensor.EmptyOp(output_shape, result_element_type)
+    result_tensor_type = ir.RankedTensorType.get(
+        output_shape, result_element_type
+    )
+    rank = len(output_shape)
+    maps = []
+    for operand in (input1, input2):
+        op_shape = list(ir.RankedTensorType(operand.type).shape)
+        pad = rank - len(op_shape)
+        exprs = [
+            ir.AffineConstantExpr.get(0)
+            if extent == 1
+            else ir.AffineDimExpr.get(pad + axis)
+            for axis, extent in enumerate(op_shape)
+        ]
+        maps.append(ir.AffineMapAttr.get(ir.AffineMap.get(rank, 0, exprs)))
+    maps.append(ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank)))
+    op = linalg.GenericOp(
+        [result_tensor_type],
+        [input1, input2],
+        [tensor.EmptyOp(output_shape, result_element_type).result],
+        ir.ArrayAttr.get(maps),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+        ),
+    )
+    in1_elem = ir.RankedTensorType(input1.type).element_type
+    in2_elem = ir.RankedTensorType(input2.type).element_type
+    block = op.regions[0].blocks.append(in1_elem, in2_elem, result_element_type)
+    real_elem = ir.ComplexType(result_element_type).element_type
+    work_type = (
+        ir.ComplexType.get(ir.F32Type.get())
+        if str(real_elem) in ("f16", "bf16")
+        else result_element_type
+    )
+    with ir.InsertionPoint(block):
+        lhs = _cast_element_scalar(block.arguments[0], in1_elem, work_type)
+        rhs = _cast_element_scalar(block.arguments[1], in2_elem, work_type)
+        out_val = scalar_fn(lhs, rhs)
+        out_val = _cast_element_scalar(out_val, work_type, result_element_type)
+        linalg.YieldOp([out_val])
+    return op
+
+
 def _gen_arith_binary_op(input1, input2, op_func):
     """Generate arithmetic binary operation. Most binary operations follow the
     same pattern.
@@ -433,6 +485,24 @@ def _gen_arith_binary_op(input1, input2, op_func):
         # A static empty result has no elements to evaluate. The TOSA
         # elementwise operators reject zero extents in their operands.
         return tensor.EmptyOp(broadcasted_result_shp, result_element_type)
+
+    if isinstance(result_element_type, ir.ComplexType) and op_func in (
+        tosa.AddOp,
+        tosa.SubOp,
+        tosa.MulOp,
+    ):
+        complex_fn = {
+            tosa.AddOp: lambda a, b: complex_dialect.AddOp(a, b).result,
+            tosa.SubOp: lambda a, b: complex_dialect.SubOp(a, b).result,
+            tosa.MulOp: lambda a, b: complex_dialect.MulOp(a, b).result,
+        }[op_func]
+        return _gen_complex_binary_op(
+            input1,
+            input2,
+            broadcasted_result_shp,
+            result_element_type,
+            complex_fn,
+        )
 
     if input1_shape != norm_input1_shape:
         input1 = tosa.ReshapeOp(
@@ -512,12 +582,14 @@ def _cast_binary_operand(value, element_type):
 
 
 def _scalar_to_tensor(
-    scalar: float | int, element_type: ir.Type, shape: list[int]
+    scalar: float | int | complex, element_type: ir.Type, shape: list[int]
 ):
     """Convert scalers to cooresponding tensors since MLIR
     doesn't support operation between scalers and tensors."""
     if 0 in shape and all(extent >= 0 for extent in shape):
         return tensor.EmptyOp(list(shape), element_type).result
+    if isinstance(element_type, ir.ComplexType):
+        return complex_splat_tensor_value(list(shape), element_type, scalar)
     if _is_float_type(element_type):
         element = ir.FloatAttr.get(element_type, float(scalar))
     else:
@@ -527,18 +599,14 @@ def _scalar_to_tensor(
 
 def _normalize_binary_operator_args(arg1, arg2):
     """Normalize the types of binary operator arguments."""
-    if isinstance(arg1, ir.Value) and (
-        isinstance(arg2, float) or isinstance(arg2, int)
-    ):
+    if isinstance(arg1, ir.Value) and isinstance(arg2, (float, int, complex)):
         arg2 = _scalar_to_tensor(
             arg2,
             ir.RankedTensorType(arg1.type).element_type,
             ir.RankedTensorType(arg1.type).shape,
         )
         return arg1, arg2
-    elif isinstance(arg2, ir.Value) and (
-        isinstance(arg1, float) or isinstance(arg1, int)
-    ):
+    elif isinstance(arg2, ir.Value) and isinstance(arg1, (float, int, complex)):
         arg1 = _scalar_to_tensor(
             arg1,
             ir.RankedTensorType(arg2.type).element_type,
@@ -555,7 +623,15 @@ def _normalize_binary_operator_args(arg1, arg2):
         is_float1 = isinstance(et1, (ir.FloatType, ir.BF16Type))
         is_float2 = isinstance(et2, (ir.FloatType, ir.BF16Type))
         if et1 != et2:
-            if is_float1 and isinstance(et2, ir.IntegerType):
+            if isinstance(et1, ir.ComplexType) and not isinstance(
+                et2, ir.ComplexType
+            ):
+                arg2 = _cast_binary_operand(arg2, et1)
+            elif isinstance(et2, ir.ComplexType) and not isinstance(
+                et1, ir.ComplexType
+            ):
+                arg1 = _cast_binary_operand(arg1, et2)
+            elif is_float1 and isinstance(et2, ir.IntegerType):
                 arg2 = _cast_binary_operand(arg2, et1)
             elif is_float2 and isinstance(et1, ir.IntegerType):
                 arg1 = _cast_binary_operand(arg1, et2)
@@ -790,6 +866,9 @@ def addmm_op(
     mat1_shp = ir.RankedTensorType(mat1.type).shape
     mat2_shp = ir.RankedTensorType(mat2.type).shape
     result_element_type = ir.RankedTensorType(mat1.type).element_type
+    if isinstance(result_element_type, ir.ComplexType):
+        mm_res = complex_matmul_generic(mat1, mat2)
+        return _gen_arith_binary_op(input_, mm_res, tosa.AddOp)
 
     # prepare output shape for matmul
     matmul_result_shp = [mat1_shp[0], mat2_shp[1]]
@@ -859,6 +938,8 @@ def bmm_op(node: BatchMatmulOp, symbol_table) -> ir.Operation:
     mat2_shp = ir.RankedTensorType(mat2.type).shape
     sizes = [input_shp[0], input_shp[1], mat2_shp[2]]
     result_element_type = ir.RankedTensorType(input_.type).element_type
+    if isinstance(result_element_type, ir.ComplexType):
+        return complex_matmul_generic(input_, mat2)
     result_type = ir.RankedTensorType.get(sizes, result_element_type)
     input_zp = _create_zero_point_tensor(input_)
     weight_zp = _create_zero_point_tensor(mat2)
@@ -1146,6 +1227,16 @@ def div_op(node: DivOp, symbol_table):
         return value
 
     input1, input2 = promote(input1), promote(input2)
+    if isinstance(result_element, ir.ComplexType):
+        input1, input2 = _normalize_binary_operator_args(input1, input2)
+        out_shape = list(node.tensor_meta["shape"])
+        return _gen_complex_binary_op(
+            input1,
+            input2,
+            out_shape,
+            result_element,
+            lambda a, b: complex_dialect.DivOp(a, b).result,
+        )
 
     return _gen_arith_binary_op(input1, input2, _inner_op)
 
@@ -1182,9 +1273,24 @@ def abs_op(node: AbsOp, symbol_table):
     From buddy graph ir's `AbsOp` operator to MLIR TOSA `abs` operation.
     """
     input1 = symbol_table.get((str(node.args[0]), 0))
-    sizes = ir.RankedTensorType(input1.type).shape
-    result_element_type = ir.RankedTensorType(input1.type).element_type
-    abs_result_tensor_type = ir.RankedTensorType.get(sizes, result_element_type)
+    sizes = list(ir.RankedTensorType(input1.type).shape)
+    src_element_type = ir.RankedTensorType(input1.type).element_type
+    if isinstance(src_element_type, ir.ComplexType):
+        real_elem = ir.ComplexType(src_element_type).element_type
+        work_complex = (
+            ir.ComplexType.get(ir.F32Type.get())
+            if str(real_elem) in ("f16", "bf16")
+            else src_element_type
+        )
+        work_real = ir.ComplexType(work_complex).element_type
+
+        def _cabs(v):
+            vc = _cast_element_scalar(v, src_element_type, work_complex)
+            mag = complex_dialect.AbsOp(vc).result
+            return _cast_element_scalar(mag, work_real, real_elem)
+
+        return _map_elements(input1, real_elem, _cabs)
+    abs_result_tensor_type = ir.RankedTensorType.get(sizes, src_element_type)
     op = tosa.AbsOp(abs_result_tensor_type, input1)
     return op
 
@@ -1494,37 +1600,10 @@ def logical_xor_op(node: LogicalXorOp, symbol_table):
 
 
 def prod_op(node: ProdOp, symbol_table):
-    """
-    Import the prod operation.
-    From buddy graph ir's `ProdOp` operator to MLIR TOSA `reduce_prod`
-    operation.
-    """
-    input1 = symbol_table.get((str(node.args[0]), 0))
-    # Handle dim parameter - can be None for reducing all dimensions
-    if len(node.args) > 1 and node.args[1] is not None:
-        dim_val = node.args[1]
-        if dim_val < 0:
-            dim_val += len(ir.RankedTensorType(input1.type).shape)
-        signless_type = ir.IntegerType.get_signless(32)
-        dim_attr = ir.IntegerAttr.get(signless_type, dim_val)
-        result = tosa.ReduceProductOp(input1, dim_attr).result
-    else:
-        # Reduce all dimensions - need to reduce one by one
-        input_shape = ir.RankedTensorType(input1.type).shape
-        result = input1
-        signless_type = ir.IntegerType.get_signless(32)
-        # Reduce from last dimension to first to avoid index issues
-        for dim in range(len(input_shape) - 1, -1, -1):
-            dim_attr = ir.IntegerAttr.get(signless_type, dim)
-            result = tosa.ReduceProductOp(result, dim_attr).result
+    """Lower Buddy ProdOp across real, integer, bool, and complex tensors."""
+    from ._linalg_ext import prod_ext_op
 
-    output_shape = list(node.tensor_meta["shape"])
-    if list(ir.RankedTensorType(result.type).shape) != output_shape:
-        result = tosa.ReshapeOp(
-            result, _create_shape_operand(output_shape)
-        ).result
-
-    return result
+    return prod_ext_op(node, symbol_table)
 
 
 def avg_pool2d_op(node: AvgPool2dOp, symbol_table):
@@ -2420,6 +2499,10 @@ def neg_op(node: NegOp, symbol_table):
     input1 = symbol_table.get((str(node.args[0]), 0))
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     input_dtype = ir.RankedTensorType(input1.type).element_type
+    if isinstance(input_dtype, ir.ComplexType):
+        return _map_elements(
+            input1, input_dtype, lambda v: complex_dialect.NegOp(v).result
+        )
     result_type = ir.RankedTensorType.get(input_shape, input_dtype)
     input1_zp = _create_zero_point_tensor(input1)
     output_zp = _create_zero_point_tensor(input1)
@@ -2441,6 +2524,65 @@ def where_op(node: WhereOp, symbol_table):
     dtype = node.tensor_meta["dtype"]
     result_element_type = mlir_element_type_get(dtype)
     output_type = ir.RankedTensorType.get(output_shape, result_element_type)
+
+    if isinstance(result_element_type, ir.ComplexType):
+        if 0 in output_shape and all(d >= 0 for d in output_shape):
+            return tensor.EmptyOp(output_shape, result_element_type)
+
+        def _prep_complex_arg(val):
+            if isinstance(val, ir.Value):
+                v_type = ir.RankedTensorType(val.type)
+                if v_type.element_type != result_element_type:
+                    return _cast_binary_operand(val, result_element_type)
+                return val
+            return complex_splat_tensor_value([], result_element_type, val)
+
+        c_tensor = (
+            condition
+            if isinstance(condition, ir.Value)
+            else _scalar_to_tensor(
+                int(bool(condition)), ir.IntegerType.get_signless(1), []
+            )
+        )
+        x_tensor = _prep_complex_arg(input1)
+        y_tensor = _prep_complex_arg(input2)
+        rank = len(output_shape)
+        maps = []
+        for operand in (c_tensor, x_tensor, y_tensor):
+            op_shape = list(ir.RankedTensorType(operand.type).shape)
+            pad = rank - len(op_shape)
+            exprs = [
+                ir.AffineConstantExpr.get(0)
+                if extent == 1
+                else ir.AffineDimExpr.get(pad + axis)
+                for axis, extent in enumerate(op_shape)
+            ]
+            maps.append(ir.AffineMapAttr.get(ir.AffineMap.get(rank, 0, exprs)))
+        maps.append(ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank)))
+        c_elem = ir.RankedTensorType(c_tensor.type).element_type
+        op = linalg.GenericOp(
+            [output_type],
+            [c_tensor, x_tensor, y_tensor],
+            [tensor.EmptyOp(output_shape, result_element_type).result],
+            ir.ArrayAttr.get(maps),
+            ir.ArrayAttr.get(
+                [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+            ),
+        )
+        block = op.regions[0].blocks.append(
+            c_elem,
+            result_element_type,
+            result_element_type,
+            result_element_type,
+        )
+        i1_type = ir.IntegerType.get_signless(1)
+        with ir.InsertionPoint(block):
+            cond_val = _cast_element_scalar(block.arguments[0], c_elem, i1_type)
+            chosen = arith.SelectOp(
+                cond_val, block.arguments[1], block.arguments[2]
+            ).result
+            linalg.YieldOp([chosen])
+        return op
 
     def _scalar_attr_for_output(value):
         type_str = str(result_element_type)
@@ -2512,6 +2654,70 @@ def where_op(node: WhereOp, symbol_table):
     return tosa.SelectOp(output_type, condition, input1, input2)
 
 
+def _complex_eq_ne_tensor_op(input1, input2, is_ne: bool):
+    input1, input2 = _normalize_binary_operator_args(input1, input2)
+    s1 = list(ir.RankedTensorType(input1.type).shape)
+    s2 = list(ir.RankedTensorType(input2.type).shape)
+    ns1, ns2 = _normalize_binary_operator_shape(s1, s2)
+    out_shape = []
+    for d1, d2 in zip(ns1, ns2):
+        if d1 == d2:
+            out_shape.append(d1)
+        elif d1 == 1:
+            out_shape.append(d2)
+        elif d2 == 1:
+            out_shape.append(d1)
+        elif d1 < 0 or d2 < 0:
+            out_shape.append(-1)
+        else:
+            raise ValueError(f"Incompatible broadcast shapes {s1} and {s2}")
+    i1 = ir.IntegerType.get_signless(1)
+    if 0 in out_shape and all(extent >= 0 for extent in out_shape):
+        return tensor.EmptyOp(out_shape, i1)
+    out_type = ir.RankedTensorType.get(out_shape, i1)
+    rank = len(out_shape)
+    maps = []
+    for operand in (input1, input2):
+        op_shape = list(ir.RankedTensorType(operand.type).shape)
+        pad = rank - len(op_shape)
+        exprs = [
+            ir.AffineConstantExpr.get(0)
+            if extent == 1
+            else ir.AffineDimExpr.get(pad + axis)
+            for axis, extent in enumerate(op_shape)
+        ]
+        maps.append(ir.AffineMapAttr.get(ir.AffineMap.get(rank, 0, exprs)))
+    maps.append(ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank)))
+    op = linalg.GenericOp(
+        [out_type],
+        [input1, input2],
+        [tensor.EmptyOp(out_shape, i1).result],
+        ir.ArrayAttr.get(maps),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+        ),
+    )
+    e1 = ir.RankedTensorType(input1.type).element_type
+    e2 = ir.RankedTensorType(input2.type).element_type
+    real1 = ir.ComplexType(e1).element_type
+    work_type = (
+        ir.ComplexType.get(ir.F32Type.get())
+        if str(real1) in ("f16", "bf16")
+        else e1
+    )
+    block = op.regions[0].blocks.append(e1, e2, i1)
+    with ir.InsertionPoint(block):
+        lhs = _cast_element_scalar(block.arguments[0], e1, work_type)
+        rhs = _cast_element_scalar(block.arguments[1], e2, work_type)
+        cmp_op = (
+            complex_dialect.NotEqualOp(lhs, rhs)
+            if is_ne
+            else complex_dialect.EqualOp(lhs, rhs)
+        )
+        linalg.YieldOp([cmp_op.result])
+    return op
+
+
 def eq_tensor_op(node: EqTensorOp, symbol_table):
     """
     Import the element-wise equality comparison operation.
@@ -2519,6 +2725,18 @@ def eq_tensor_op(node: EqTensorOp, symbol_table):
     """
     input1 = symbol_table.get((str(node.args[0]), 0), node.args[0])
     input2 = symbol_table.get((str(node.args[1]), 0), node.args[1])
+    if (
+        isinstance(input1, ir.Value)
+        and isinstance(
+            ir.RankedTensorType(input1.type).element_type, ir.ComplexType
+        )
+    ) or (
+        isinstance(input2, ir.Value)
+        and isinstance(
+            ir.RankedTensorType(input2.type).element_type, ir.ComplexType
+        )
+    ):
+        return _complex_eq_ne_tensor_op(input1, input2, is_ne=False)
     input1, input2, broadcasted_shape = _broadcast_binary_operands(
         input1, input2
     )
@@ -2533,6 +2751,18 @@ def ne_tensor_op(node: NeTensorOp, symbol_table):
     """
     input1 = symbol_table.get((str(node.args[0]), 0), node.args[0])
     input2 = symbol_table.get((str(node.args[1]), 0), node.args[1])
+    if (
+        isinstance(input1, ir.Value)
+        and isinstance(
+            ir.RankedTensorType(input1.type).element_type, ir.ComplexType
+        )
+    ) or (
+        isinstance(input2, ir.Value)
+        and isinstance(
+            ir.RankedTensorType(input2.type).element_type, ir.ComplexType
+        )
+    ):
+        return _complex_eq_ne_tensor_op(input1, input2, is_ne=True)
     input1, input2, broadcasted_shape = _broadcast_binary_operands(
         input1, input2
     )
@@ -2853,15 +3083,222 @@ def reshape_op(node: ReshapeOp, symbol_table):
     return _reshape_or_extract_for_complex(input1, new_shape)
 
 
+def _view_dtype_storage_bytes(elem_ty: ir.Type) -> int:
+    if isinstance(elem_ty, ir.ComplexType):
+        return (2 * ir.ComplexType(elem_ty).element_type.width) // 8
+    if isinstance(elem_ty, ir.IntegerType):
+        return 1 if elem_ty.width == 1 else elem_ty.width // 8
+    return elem_ty.width // 8
+
+
 def view_dtype_op(node: ViewDtypeOp, symbol_table):
     input_tensor = symbol_table.get((str(node.args[0]), 0))
     if input_tensor is None:
         return
 
+    in_rtt = ir.RankedTensorType(input_tensor.type)
+    in_shape = list(in_rtt.shape)
+    in_elem = in_rtt.element_type
     out_shape = list(node.tensor_meta["shape"])
     out_dtype = mlir_element_type_get(node.tensor_meta["dtype"])
+    if in_elem == out_dtype and in_shape == out_shape:
+        return input_tensor
+    if 0 in out_shape and all(int(d) >= 0 for d in out_shape):
+        return tensor.EmptyOp(out_shape, out_dtype)
+
     out_type = ir.RankedTensorType.get(out_shape, out_dtype)
-    return tensor.BitcastOp(out_type, input_tensor)
+    if (
+        not isinstance(in_elem, ir.ComplexType)
+        and not isinstance(out_dtype, ir.ComplexType)
+        and str(in_elem) != "i1"
+        and str(out_dtype) != "i1"
+        and in_shape == out_shape
+    ):
+        return tensor.BitcastOp(out_type, input_tensor)
+
+    idx_ty = ir.IndexType.get()
+
+    def _c_idx(v: int):
+        return arith.ConstantOp(idx_ty, int(v)).result
+
+    # Fast path: complex<R> [..., K] -> R [..., 2*K]
+    if (
+        isinstance(in_elem, ir.ComplexType)
+        and ir.ComplexType(in_elem).element_type == out_dtype
+        and len(out_shape) >= 1
+    ):
+        rank = len(out_shape)
+        init = tensor.EmptyOp(out_shape, out_dtype).result
+        out_map = ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank))
+        iter_types = ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+        )
+        op = linalg.GenericOp(
+            [out_type], [], [init], ir.ArrayAttr.get([out_map]), iter_types
+        )
+        blk = ir.Block.create_at_start(op.region, [out_dtype])
+        with ir.InsertionPoint(blk):
+            coords = [
+                linalg.IndexOp(ir._i64Attr(d, None)).result for d in range(rank)
+            ]
+            two = _c_idx(2)
+            elem_idx = arith.DivUIOp(coords[-1], two).result
+            rem = arith.RemUIOp(coords[-1], two).result
+            is_im = arith.CmpIOp(arith.CmpIPredicate.ne, rem, _c_idx(0)).result
+            cv = tensor.ExtractOp(input_tensor, [*coords[:-1], elem_idx]).result
+            res = arith.SelectOp(
+                is_im,
+                complex_dialect.ImOp(cv).result,
+                complex_dialect.ReOp(cv).result,
+            ).result
+            linalg.YieldOp([res])
+        return op
+
+    # Fast path: R [..., 2*K] -> complex<R> [..., K]
+    if (
+        isinstance(out_dtype, ir.ComplexType)
+        and ir.ComplexType(out_dtype).element_type == in_elem
+        and len(out_shape) >= 1
+    ):
+        rank = len(out_shape)
+        init = tensor.EmptyOp(out_shape, out_dtype).result
+        out_map = ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank))
+        iter_types = ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+        )
+        op = linalg.GenericOp(
+            [out_type], [], [init], ir.ArrayAttr.get([out_map]), iter_types
+        )
+        blk = ir.Block.create_at_start(op.region, [out_dtype])
+        with ir.InsertionPoint(blk):
+            coords = [
+                linalg.IndexOp(ir._i64Attr(d, None)).result for d in range(rank)
+            ]
+            base = arith.MulIOp(coords[-1], _c_idx(2)).result
+            re = tensor.ExtractOp(input_tensor, [*coords[:-1], base]).result
+            im = tensor.ExtractOp(
+                input_tensor,
+                [*coords[:-1], arith.AddIOp(base, _c_idx(1)).result],
+            ).result
+            linalg.YieldOp([complex_dialect.CreateOp(out_dtype, re, im).result])
+        return op
+
+    in_bytes = _view_dtype_storage_bytes(in_elem)
+    out_bytes = _view_dtype_storage_bytes(out_dtype)
+    i8 = ir.IntegerType.get_signless(8)
+
+    def _extract_byte(val, byte_idx):
+        if isinstance(in_elem, ir.ComplexType):
+            half_bytes = in_bytes // 2
+            half_bits = half_bytes * 8
+            w_ty = ir.IntegerType.get_signless(half_bits)
+            re_w = arith.BitcastOp(
+                w_ty, complex_dialect.ReOp(val).result
+            ).result
+            im_w = arith.BitcastOp(
+                w_ty, complex_dialect.ImOp(val).result
+            ).result
+            hb_idx = _c_idx(half_bytes)
+            is_hi = arith.CmpIOp(
+                arith.CmpIPredicate.uge, byte_idx, hb_idx
+            ).result
+            word = arith.SelectOp(is_hi, im_w, re_w).result
+            sub_off = arith.SelectOp(is_hi, hb_idx, _c_idx(0)).result
+            local_b = arith.SubIOp(byte_idx, sub_off).result
+            shift_idx = arith.MulIOp(local_b, _c_idx(8)).result
+            shift = arith.IndexCastOp(w_ty, shift_idx).result
+            return arith.TruncIOp(i8, arith.ShRUIOp(word, shift).result).result
+
+        bits = in_bytes * 8
+        w_ty = ir.IntegerType.get_signless(bits)
+        if isinstance(in_elem, ir.IntegerType):
+            if in_elem.width == 1:
+                word = arith.ExtUIOp(i8, val).result
+            elif in_elem.is_unsigned:
+                word = _integer_sign_cast(val, w_ty)
+            else:
+                word = val
+        else:
+            word = arith.BitcastOp(w_ty, val).result
+        if in_bytes == 1:
+            return word
+        shift_idx = arith.MulIOp(byte_idx, _c_idx(8)).result
+        shift = arith.IndexCastOp(w_ty, shift_idx).result
+        return arith.TruncIOp(i8, arith.ShRUIOp(word, shift).result).result
+
+    rank = len(out_shape)
+    init = tensor.EmptyOp(out_shape, out_dtype).result
+    out_map = ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank))
+    iter_types = ir.ArrayAttr.get(
+        [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+    )
+    op = linalg.GenericOp(
+        [out_type], [], [init], ir.ArrayAttr.get([out_map]), iter_types
+    )
+    blk = ir.Block.create_at_start(op.region, [out_dtype])
+    with ir.InsertionPoint(blk):
+        coords = [
+            linalg.IndexOp(ir._i64Attr(d, None)).result for d in range(rank)
+        ]
+        prefix = coords[:-1] if rank > 0 else []
+        base_byte = (
+            arith.MulIOp(coords[-1], _c_idx(out_bytes)).result
+            if rank > 0
+            else _c_idx(0)
+        )
+
+        def _pack_word(byte_offset: int, num_bytes: int):
+            w_ty = ir.IntegerType.get_signless(num_bytes * 8)
+            acc = arith.ConstantOp(w_ty, 0).result
+            in_b_const = _c_idx(in_bytes)
+            for k in range(num_bytes):
+                bpos = arith.AddIOp(base_byte, _c_idx(byte_offset + k)).result
+                if rank > 0:
+                    elem_idx = arith.DivUIOp(bpos, in_b_const).result
+                    sub_b = arith.RemUIOp(bpos, in_b_const).result
+                    src_val = tensor.ExtractOp(
+                        input_tensor, [*prefix, elem_idx]
+                    ).result
+                else:
+                    sub_b = bpos
+                    src_val = tensor.ExtractOp(input_tensor, []).result
+                b_val = _extract_byte(src_val, sub_b)
+                b_ext = (
+                    b_val
+                    if num_bytes == 1
+                    else arith.ExtUIOp(w_ty, b_val).result
+                )
+                if k > 0:
+                    sh = arith.ConstantOp(w_ty, k * 8).result
+                    b_ext = arith.ShLIOp(b_ext, sh).result
+                acc = arith.OrIOp(acc, b_ext).result
+            return acc
+
+        if isinstance(out_dtype, ir.ComplexType):
+            real_ty = ir.ComplexType(out_dtype).element_type
+            half_bytes = out_bytes // 2
+            re_w = _pack_word(0, half_bytes)
+            im_w = _pack_word(half_bytes, half_bytes)
+            res = complex_dialect.CreateOp(
+                out_dtype,
+                arith.BitcastOp(real_ty, re_w).result,
+                arith.BitcastOp(real_ty, im_w).result,
+            ).result
+        elif isinstance(out_dtype, ir.IntegerType):
+            w = _pack_word(0, out_bytes)
+            if out_dtype.width == 1:
+                res = arith.CmpIOp(
+                    arith.CmpIPredicate.ne, w, arith.ConstantOp(i8, 0).result
+                ).result
+            elif out_dtype.is_unsigned:
+                res = _integer_sign_cast(w, out_dtype)
+            else:
+                res = w
+        else:
+            w = _pack_word(0, out_bytes)
+            res = arith.BitcastOp(out_dtype, w).result
+        linalg.YieldOp([res])
+    return op
 
 
 def _build_reassociation_attr(groups):
@@ -2882,15 +3319,19 @@ def _match_expand_groups(input_shape, output_shape):
     for in_pos, in_dim in enumerate(input_shape):
         start = out_pos
         prod = 1
+        is_last = in_pos == len(input_shape) - 1
         while True:
             if out_pos >= len(output_shape):
                 return None
             prod *= int(output_shape[out_pos])
             out_pos += 1
             remaining_inputs = len(input_shape) - in_pos - 1
-            if (
-                prod == int(in_dim)
-                and (len(output_shape) - out_pos) >= remaining_inputs
+            if prod == int(in_dim) and (
+                (is_last and out_pos == len(output_shape))
+                or (
+                    not is_last
+                    and (len(output_shape) - out_pos) >= remaining_inputs
+                )
             ):
                 groups.append(list(range(start, out_pos)))
                 break
@@ -2904,7 +3345,7 @@ def _match_expand_groups(input_shape, output_shape):
 def _match_collapse_groups(input_shape, output_shape):
     groups = []
     in_pos = 0
-    for out_dim in output_shape:
+    for out_pos, out_dim in enumerate(output_shape):
         start = in_pos
         prod = 1
         while prod < int(out_dim) and in_pos < len(input_shape):
@@ -2913,6 +3354,9 @@ def _match_collapse_groups(input_shape, output_shape):
         if start == in_pos and in_pos < len(input_shape):
             prod *= int(input_shape[in_pos])
             in_pos += 1
+        if out_pos == len(output_shape) - 1:
+            while in_pos < len(input_shape) and int(input_shape[in_pos]) == 1:
+                in_pos += 1
         if prod != int(out_dim):
             return None
         groups.append(list(range(start, in_pos)))
@@ -2996,26 +3440,63 @@ def _reshape_or_extract_for_complex(input_tensor, output_shape):
             input_tensor, input_shape, element_type
         )
 
-    if "complex<" in str(element_type):
-        result_type = ir.RankedTensorType.get(output_shape, element_type)
-        if len(output_shape) > len(input_shape):
-            groups = _match_expand_groups(input_shape, output_shape)
+    if isinstance(element_type, ir.ComplexType) or "complex<" in str(
+        element_type
+    ):
+        out_dims = [int(x) for x in output_shape]
+        result_type = ir.RankedTensorType.get(out_dims, element_type)
+        if len(input_shape) == 0:
+            return tensor.ExpandShapeOp(
+                result_type,
+                input_tensor,
+                ir.ArrayAttr.get([], None),
+                [],
+                out_dims,
+            ).result
+        if len(out_dims) == 0:
+            return tensor.CollapseShapeOp(
+                result_type,
+                input_tensor,
+                ir.ArrayAttr.get([], None),
+            ).result
+        if len(out_dims) > len(input_shape):
+            groups = _match_expand_groups(input_shape, out_dims)
             if groups is not None:
                 return tensor.ExpandShapeOp(
                     result_type,
                     input_tensor,
                     _build_reassociation_attr(groups),
                     [],
-                    [int(x) for x in output_shape],
+                    out_dims,
                 ).result
-        elif len(output_shape) < len(input_shape):
-            groups = _match_collapse_groups(input_shape, output_shape)
+        elif len(out_dims) < len(input_shape):
+            groups = _match_collapse_groups(input_shape, out_dims)
             if groups is not None:
                 return tensor.CollapseShapeOp(
                     result_type,
                     input_tensor,
                     _build_reassociation_attr(groups),
                 ).result
+        total_elems = 1
+        for d in input_shape:
+            total_elems *= int(d)
+        flat = input_tensor
+        if len(input_shape) > 1:
+            flat_type = ir.RankedTensorType.get([total_elems], element_type)
+            flat = tensor.CollapseShapeOp(
+                flat_type,
+                input_tensor,
+                _build_reassociation_attr([list(range(len(input_shape)))]),
+            ).result
+        if len(out_dims) == 1:
+            return flat
+        return tensor.ExpandShapeOp(
+            result_type,
+            flat,
+            _build_reassociation_attr([list(range(len(out_dims)))]),
+            [],
+            out_dims,
+        ).result
 
     shape_operand = _create_shape_operand(output_shape)
     return tosa.ReshapeOp(input_tensor, shape_operand).result
@@ -3545,22 +4026,38 @@ def var_mean_op(node: VarMeanOp, symbol_table):
     return var_op, mean_op
 
 
+def _permute_tensor_op(source, axes):
+    source_type = ir.RankedTensorType(source.type)
+    shape = list(source_type.shape)
+    rank = len(shape)
+    identity = list(range(rank))
+    if axes == identity:
+        return source
+    out_shape = [shape[axis] for axis in axes]
+    elem_type = source_type.element_type
+    if isinstance(elem_type, ir.ComplexType):
+        if 0 in out_shape and all(d >= 0 for d in out_shape):
+            return tensor.EmptyOp(out_shape, elem_type).result
+        init = tensor.EmptyOp(out_shape, elem_type).result
+        return linalg.TransposeOp(
+            [ir.RankedTensorType.get(out_shape, elem_type)],
+            source,
+            init,
+            ir.DenseI64ArrayAttr.get([int(a) for a in axes]),
+        ).result
+    output_type = ir.RankedTensorType.get(out_shape, elem_type)
+    return tosa.TransposeOp(output_type, source, _create_permutation_attr(axes))
+
+
 def permute_op(node: PermuteOp, symbol_table):
     """Normalize PyTorch's negative axes before emitting a TOSA permutation."""
     source = symbol_table[(str(node.args[0]), 0)]
     source_type = ir.RankedTensorType(source.type)
-    shape = list(source_type.shape)
-    rank = len(shape)
+    rank = len(source_type.shape)
     axes = [axis + rank if axis < 0 else axis for axis in node.args[1]]
-    identity = list(range(rank))
-    if sorted(axes) != identity:
+    if sorted(axes) != list(range(rank)):
         raise ValueError("permute expects each input axis exactly once")
-    if axes == identity:
-        return source
-    output_type = ir.RankedTensorType.get(
-        [shape[axis] for axis in axes], source_type.element_type
-    )
-    return tosa.TransposeOp(output_type, source, _create_permutation_attr(axes))
+    return _permute_tensor_op(source, axes)
 
 
 def embedding_op(node: EmbeddingOp, symbol_table):
@@ -3694,6 +4191,61 @@ def expand_op(node: ExpandOp, symbol_table) -> ir.Operation:
     return _broadcast_tensor_without_arith(to_expand_tensor, expanded_size)
 
 
+def _reduce_complex_sum(
+    input_tensor, reduce_dims: list[int], output_shape: list[int], elem_type
+):
+    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
+    if 0 in output_shape and all(d >= 0 for d in output_shape):
+        return tensor.EmptyOp(output_shape, elem_type).result
+    if 0 in input_shape and all(d >= 0 for d in input_shape):
+        return _scalar_to_tensor(0, elem_type, output_shape)
+    rank = len(input_shape)
+    red_set = set(reduce_dims)
+    kept_axes = [ax for ax in range(rank) if ax not in red_set]
+    kept_shape = [input_shape[ax] for ax in kept_axes]
+    init = _scalar_to_tensor(0, elem_type, kept_shape)
+    in_map = ir.AffineMap.get_identity(rank)
+    out_exprs = [ir.AffineDimExpr.get(ax) for ax in kept_axes]
+    out_map = ir.AffineMap.get(rank, 0, out_exprs)
+    iter_types = [
+        ir.Attribute.parse(
+            "#linalg.iterator_type<reduction>"
+            if ax in red_set
+            else "#linalg.iterator_type<parallel>"
+        )
+        for ax in range(rank)
+    ]
+    real_elem = ir.ComplexType(elem_type).element_type
+    work_type = (
+        ir.ComplexType.get(ir.F32Type.get())
+        if str(real_elem) in ("f16", "bf16")
+        else elem_type
+    )
+    if work_type != elem_type:
+        init = _cast_binary_operand(init, work_type)
+    op = linalg.GenericOp(
+        [init.type],
+        [input_tensor],
+        [init],
+        ir.ArrayAttr.get(
+            [ir.AffineMapAttr.get(in_map), ir.AffineMapAttr.get(out_map)]
+        ),
+        ir.ArrayAttr.get(iter_types),
+    )
+    in_elem = ir.RankedTensorType(input_tensor.type).element_type
+    block = op.regions[0].blocks.append(in_elem, work_type)
+    with ir.InsertionPoint(block):
+        v = _cast_element_scalar(block.arguments[0], in_elem, work_type)
+        acc = complex_dialect.AddOp(block.arguments[1], v).result
+        linalg.YieldOp([acc])
+    res = op.result
+    if work_type != elem_type:
+        res = _cast_binary_operand(res, elem_type)
+    if list(ir.RankedTensorType(res.type).shape) != output_shape:
+        res = _reshape_or_extract_for_complex(res, output_shape)
+    return res
+
+
 def sum_op(node: SumDimOp, symbol_table):
     """
     Import the sum operation.
@@ -3738,6 +4290,10 @@ def sum_op(node: SumDimOp, symbol_table):
     reduce_sum_dims = [
         dim if dim >= 0 else dim_cnt + dim for dim in list(reduce_sum_dims)
     ]
+    if isinstance(target_element_type, ir.ComplexType):
+        return _reduce_complex_sum(
+            input_tensor, reduce_sum_dims, output_shape, target_element_type
+        )
     result = input_tensor
     for dim in reduce_sum_dims:
         reduce_dim_attr = ir.IntegerAttr.get(
@@ -3762,16 +4318,10 @@ def t_op(node: TOp, symbol_table):
     assert input1 is not None
 
     input_shape = list(ir.RankedTensorType(input1.type).shape)
-    output_shape = list(node.tensor_meta["shape"])
-    assert len(input_shape) == 2, "Input tensor must be 2D"
-    perms_attr = _create_permutation_attr([1, 0])
-    result_element_type = ir.RankedTensorType(input1.type).element_type
-    permute_result_type = ir.RankedTensorType.get(
-        output_shape, result_element_type
-    )
-    op = tosa.TransposeOp(permute_result_type, input1, perms_attr)
-
-    return op
+    if len(input_shape) < 2:
+        return input1
+    assert len(input_shape) == 2, "Input tensor must be <= 2D"
+    return _permute_tensor_op(input1, [1, 0])
 
 
 def transpose_op(node: TransposeOp, symbol_table):
@@ -3787,19 +4337,14 @@ def transpose_op(node: TransposeOp, symbol_table):
     dim1 = int(node.args[1])
     dim2 = int(node.args[2])
     input_shape = list(ir.RankedTensorType(input1.type).shape)
-    perm_list = [i for i in range(len(input_shape))]
-    temp = perm_list[dim1]
-    perm_list[dim1] = perm_list[dim2]
-    perm_list[dim2] = temp
-    output_shape = list(node.tensor_meta["shape"])
-    perms_attr = _create_permutation_attr(perm_list)
-    result_element_type = ir.RankedTensorType(input1.type).element_type
-    permute_result_type = ir.RankedTensorType.get(
-        output_shape, result_element_type
-    )
-    op = tosa.TransposeOp(permute_result_type, input1, perms_attr)
-
-    return op
+    rank = len(input_shape)
+    if dim1 < 0:
+        dim1 += rank
+    if dim2 < 0:
+        dim2 += rank
+    perm_list = [i for i in range(rank)]
+    perm_list[dim1], perm_list[dim2] = perm_list[dim2], perm_list[dim1]
+    return _permute_tensor_op(input1, perm_list)
 
 
 def maxpool2d_op(node: MaxPool2dOp, symbol_table):
@@ -5511,7 +6056,10 @@ def zeros_op(node: ZerosOp, symbol_table):
     output_shape = list(node.tensor_meta["shape"])
     dtype = node.tensor_meta["dtype"]
     result_element_type = mlir_element_type_get(dtype)
-    result_type = ir.RankedTensorType.get(output_shape, result_element_type)
+    if isinstance(result_element_type, ir.ComplexType):
+        return complex_splat_tensor_value(
+            output_shape, result_element_type, 0.0
+        )
 
     if str(result_element_type).find("f") != -1:
         zero_attr = ir.FloatAttr.get(result_element_type, 0.0)
@@ -5529,7 +6077,8 @@ def zeros_like_op(node: ZerosLikeOp, symbol_table):
     input1 = symbol_table.get((str(node.args[0]), 0))
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     input_dtype = ir.RankedTensorType(input1.type).element_type
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
+    if isinstance(input_dtype, ir.ComplexType):
+        return complex_splat_tensor_value(input_shape, input_dtype, 0.0)
 
     if str(input_dtype).find("f") != -1:
         zero_attr = ir.FloatAttr.get(input_dtype, 0.0)
@@ -5547,7 +6096,8 @@ def ones_like_op(node: OnesLikeOp, symbol_table):
     input1 = symbol_table.get((str(node.args[0]), 0))
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     input_dtype = ir.RankedTensorType(input1.type).element_type
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
+    if isinstance(input_dtype, ir.ComplexType):
+        return complex_splat_tensor_value(input_shape, input_dtype, 1.0)
 
     if str(input_dtype).find("f") != -1:
         one_attr = ir.FloatAttr.get(input_dtype, 1.0)
@@ -5566,7 +6116,8 @@ def full_like_op(node: FullLikeOp, symbol_table):
     fill_value = node.args[1]
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     input_dtype = ir.RankedTensorType(input1.type).element_type
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
+    if isinstance(input_dtype, ir.ComplexType):
+        return complex_splat_tensor_value(input_shape, input_dtype, fill_value)
 
     if str(input_dtype).find("f") != -1:
         value_attr = ir.FloatAttr.get(input_dtype, float(fill_value))
@@ -6832,6 +7383,11 @@ def add_scalar_op(node: AddScalarOp, symbol_table):
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     dtype = node.tensor_meta["dtype"]
     input_dtype = mlir_element_type_get(dtype)
+    if isinstance(input_dtype, ir.ComplexType):
+        if ir.RankedTensorType(input1.type).element_type != input_dtype:
+            input1 = _cast_binary_operand(input1, input_dtype)
+        eff = complex(scalar) * complex(alpha)
+        return _gen_arith_binary_op(input1, eff, tosa.AddOp)
     if ir.RankedTensorType(input1.type).element_type != input_dtype:
         input1 = tosa.CastOp(
             ir.RankedTensorType.get(input_shape, input_dtype), input1
@@ -6865,6 +7421,11 @@ def sub_scalar_op(node: SubScalarOp, symbol_table):
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     dtype = node.tensor_meta["dtype"]
     input_dtype = mlir_element_type_get(dtype)
+    if isinstance(input_dtype, ir.ComplexType):
+        if ir.RankedTensorType(input1.type).element_type != input_dtype:
+            input1 = _cast_binary_operand(input1, input_dtype)
+        eff = complex(scalar) * complex(alpha)
+        return _gen_arith_binary_op(input1, eff, tosa.SubOp)
     if ir.RankedTensorType(input1.type).element_type != input_dtype:
         input1 = tosa.CastOp(
             ir.RankedTensorType.get(input_shape, input_dtype), input1
@@ -6901,6 +7462,15 @@ def div_scalar_op(node: DivScalarOp, symbol_table):
         return tensor.EmptyOp(input_shape, input_dtype).result
     if input1.type.element_type != input_dtype:
         input1 = _cast_binary_operand(input1, input_dtype)
+    if isinstance(input_dtype, ir.ComplexType):
+        rhs = _scalar_to_tensor(complex(scalar), input_dtype, input_shape)
+        return _gen_complex_binary_op(
+            input1,
+            rhs,
+            input_shape,
+            input_dtype,
+            lambda a, b: complex_dialect.DivOp(a, b).result,
+        )
 
     # Create reciprocal of scalar
     reciprocal_value = 1.0 / float(scalar)
@@ -7322,6 +7892,10 @@ def alias_op(node: AliasOp, symbol_table):
 
     if input_shape == output_shape and input_dtype == output_dtype:
         return input1
+    if isinstance(output_dtype, ir.ComplexType):
+        if input_dtype != output_dtype:
+            input1 = _cast_binary_operand(input1, output_dtype)
+        return _reshape_or_extract_for_complex(input1, output_shape)
 
     return tosa.IdentityOp(
         ir.RankedTensorType.get(output_shape, output_dtype), input1
@@ -7711,9 +8285,17 @@ def sum_default_op(node: SumDefaultOp, symbol_table):
             target_element_type = ir.IntegerType.get_signless(64)
 
     if target_element_type != input_dtype:
-        cast_type = ir.RankedTensorType.get(input_shape, target_element_type)
-        input1 = tosa.CastOp(cast_type, input1).result
+        input1 = _cast_binary_operand(input1, target_element_type)
         input_dtype = target_element_type
+
+    output_shape = list(node.tensor_meta["shape"])
+    if isinstance(target_element_type, ir.ComplexType):
+        return _reduce_complex_sum(
+            input1,
+            list(range(len(input_shape))),
+            output_shape,
+            target_element_type,
+        )
 
     # Reduce sum over all dimensions
     result = input1
@@ -7721,7 +8303,6 @@ def sum_default_op(node: SumDefaultOp, symbol_table):
         axis_attr = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), axis)
         result = tosa.ReduceSumOp(result, axis_attr).results[0]
 
-    output_shape = list(node.tensor_meta["shape"])
     if list(ir.RankedTensorType(result.type).shape) != output_shape:
         result = tosa.ReshapeOp(
             result, _create_shape_operand(output_shape)
@@ -13292,132 +13873,77 @@ def resize_op(node: ResizeOp, symbol_table):
 
 def diagonal_op(node: DiagonalOp, symbol_table):
     """
-    Extract diagonal elements from a tensor.
-    Implements aten.diagonal.default: Extracts diagonal elements.
-
-    Args:
-        node: DiagonalOp node with args[0]=input, args[1]=offset (default 0),
-              args[2]=dim1 (default 0), args[3]=dim2 (default 1)
-        symbol_table: Mapping of variable names to tensor references.
-
-    Returns:
-        Tensor containing the diagonal elements.
+    Extract diagonal elements from a tensor of rank >= 2 across arbitrary
+    (dim1, dim2), offset, and element types (real, integer, bool, complex).
     """
-    input_tensor = symbol_table.get((str(node.args[0]), 0), node.args[0])
-    offset = node.args[1] if len(node.args) > 1 else 0
-    dim1 = node.args[2] if len(node.args) > 2 else 0
-    dim2 = node.args[3] if len(node.args) > 3 else 1
+    arg0 = node.args[0]
+    if isinstance(arg0, tuple):
+        input_tensor = symbol_table[(str(arg0[0]), int(arg0[1]))]
+    else:
+        input_tensor = symbol_table.get((str(arg0), 0), arg0)
+    offset = int(_argument(node, 1, "offset", 0))
+    dim1 = int(_argument(node, 2, "dim1", 0))
+    dim2 = int(_argument(node, 3, "dim2", 1))
 
     input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
     input_dtype = ir.RankedTensorType(input_tensor.type).element_type
     ndim = len(input_shape)
 
-    # Handle negative dimensions
     if dim1 < 0:
         dim1 += ndim
     if dim2 < 0:
         dim2 += ndim
 
-    # Get the dimensions for diagonal extraction
     size1 = input_shape[dim1]
     size2 = input_shape[dim2]
 
-    # Calculate diagonal size
     if offset >= 0:
-        diag_size = min(size1, size2 - offset)
+        diag_size = max(0, min(size1, size2 - offset))
     else:
-        diag_size = min(size1 + offset, size2)
+        diag_size = max(0, min(size1 + offset, size2))
 
-    if diag_size <= 0:
-        # Return empty tensor
-        result_shape = [
-            s for i, s in enumerate(input_shape) if i not in (dim1, dim2)
-        ] + [0]
-        result_type = ir.RankedTensorType.get(result_shape, input_dtype)
-        zero = _get_zero_scalar(input_dtype)
-        result_attr = ir.DenseElementsAttr.get_splat(result_type, zero)
-        return tosa.ConstOp(result_attr)
+    kept_dims = [i for i in range(ndim) if i not in (dim1, dim2)]
+    result_shape = [input_shape[i] for i in kept_dims] + [diag_size]
+    if 0 in result_shape:
+        return tensor.EmptyOp(result_shape, input_dtype)
 
-    # Build result shape: remove dim1 and dim2, add diag_size at end
-    result_shape = [
-        s for i, s in enumerate(input_shape) if i not in (dim1, dim2)
-    ] + [diag_size]
     result_type = ir.RankedTensorType.get(result_shape, input_dtype)
+    out_rank = len(result_shape)
+    output_tensor = tensor.EmptyOp(result_shape, input_dtype).result
+    id_map = ir.AffineMap.get_identity(out_rank)
+    result = linalg.GenericOp(
+        [result_type],
+        [],
+        [output_tensor],
+        ir.ArrayAttr.get([ir.AffineMapAttr.get(id_map)]),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * out_rank
+        ),
+    )
 
-    # For 2D input, use a simpler approach with gather
-    if ndim == 2:
-        # Create indices for diagonal using tosa.const
-        i64_type = ir.IntegerType.get_signless(64)
-        idx_type = ir.RankedTensorType.get([diag_size], i64_type)
-
-        # Create index tensors
-        if offset >= 0:
-            idx1_values = list(range(diag_size))
-            idx2_values = list(range(offset, offset + diag_size))
+    block = result.regions[0].blocks.append(input_dtype)
+    with ir.InsertionPoint(block):
+        d_idx = linalg.IndexOp(out_rank - 1).result
+        if offset > 0:
+            idx_dim1 = d_idx
+            idx_dim2 = arith.AddIOp(d_idx, _index(offset)).result
+        elif offset < 0:
+            idx_dim1 = arith.AddIOp(d_idx, _index(-offset)).result
+            idx_dim2 = d_idx
         else:
-            idx1_values = list(range(-offset, -offset + diag_size))
-            idx2_values = list(range(diag_size))
+            idx_dim1 = d_idx
+            idx_dim2 = d_idx
 
-        # Use memoryview directly with type parameter
-        idx1_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("q", idx1_values)), type=idx_type
-        )
-        idx2_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("q", idx2_values)), type=idx_type
-        )
+        extract_indices = [None] * ndim
+        for out_pos, orig_dim in enumerate(kept_dims):
+            extract_indices[orig_dim] = linalg.IndexOp(out_pos).result
+        extract_indices[dim1] = idx_dim1
+        extract_indices[dim2] = idx_dim2
 
-        idx1_tensor = tosa.ConstOp(idx1_attr).result
-        idx2_tensor = tosa.ConstOp(idx2_attr).result
+        extracted = tensor.ExtractOp(input_tensor, extract_indices)
+        linalg.YieldOp([extracted.result])
 
-        # Use linalg.generic to gather diagonal elements
-        # Create an empty tensor for output
-        output_tensor = tensor.EmptyOp([diag_size], input_dtype)
-
-        # Define the indexing maps and gather operation
-        index_type = ir.IndexType.get()
-
-        # Use linalg.generic for gathering
-        map0 = ir.AffineMap.get(1, 0, [ir.AffineExpr.get_dim(0)])
-
-        # Create the generic op
-        result = linalg.GenericOp(
-            [result_type],
-            [idx1_tensor, idx2_tensor],
-            [output_tensor.result],
-            ir.ArrayAttr.get(
-                [
-                    ir.AffineMapAttr.get(map0),
-                    ir.AffineMapAttr.get(map0),
-                    ir.AffineMapAttr.get(map0),
-                ]
-            ),
-            ir.ArrayAttr.get(
-                [ir.Attribute.parse("#linalg.iterator_type<parallel>")]
-            ),
-        )
-
-        block = result.regions[0].blocks.append(i64_type, i64_type, input_dtype)
-        with ir.InsertionPoint(block):
-            idx1_val = block.arguments[0]
-            idx2_val = block.arguments[1]
-
-            # Convert to index type
-            idx1_index = arith.IndexCastOp(index_type, idx1_val)
-            idx2_index = arith.IndexCastOp(index_type, idx2_val)
-
-            # Extract element from input tensor
-            extracted = tensor.ExtractOp(
-                input_tensor, [idx1_index.result, idx2_index.result]
-            )
-            linalg.YieldOp([extracted.result])
-
-        return result
-    else:
-        # For higher dimensional tensors, need more complex handling
-        # For now, return a placeholder using tensor operations
-        # This is a simplified implementation
-        output_tensor = tensor.EmptyOp(result_shape, input_dtype)
-        return output_tensor
+    return result
 
 
 def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
