@@ -1,11 +1,9 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
 
 import torch
-import torch._dynamo as dynamo
-from torch._inductor.decomposition import decompositions as inductor_decomp
-
 from buddy.compiler.frontend import DynamoCompiler
 from buddy.compiler.ops import tosa
+from torch._inductor.decomposition import decompositions as inductor_decomp
 
 
 def foo(x):
@@ -28,7 +26,8 @@ print(graph._imported_module)
 
 # CHECK: module {
 # CHECK-LABEL: func.func @forward
-# CHECK: %{{.*}} = tosa.reduce_product
-# CHECK: return %{{.*}}
+# CHECK: scf.for
+# CHECK: %{{.*}} = arith.mulf
+# CHECK: return %{{.*}} : tensor<2x1xf32>
 # CHECK: }
 # CHECK: }
