@@ -26,14 +26,17 @@ from pathlib import Path
 from types import FunctionType
 from typing import TYPE_CHECKING
 
+import buddy_mlir.dialects.cf as cf
 import buddy_mlir.dialects.func as func
 import buddy_mlir.ir as ir
 import numpy as np
 import torch
 from buddy_mlir import runtime as rt
+from buddy_mlir.dialects import arith, tensor
 from buddy_mlir.passmanager import PassManager
 
 from .operation import *
+from .runtime_assertions import guard_function_results, lower_assertion
 from .type import *
 
 if TYPE_CHECKING:
@@ -181,6 +184,8 @@ class Graph:
         self._output_memref = None
         self._output_element_types = []
         self._output_descriptor = None
+        self._runtime_assertion_messages = ()
+        self._return_runtime_errors = False
         self.execution_engine = None
         self.op_groups: dict[str, list[Op]] = {}
         self.group_map_device: dict[str, DeviceType] = {}
@@ -633,22 +638,9 @@ class Graph:
         for transform_func in func_list:
             transform_func(self)
 
-    def lower_to_top_level_ir(self):
-        """
-        Lowers the graph to top-level MLIR dialects.
-
-        Parameters:
-        - do_params_pack: bool, optional (default=False)
-            Flag indicating whether to perform parameters packing to one memref.
-
-        Returns:
-        None
-
-        Example:
-        graph_instance = Graph(inputs, fake_params, ops_registry, func_name)
-        graph_instance.lower_to_top_level_ir(do_params_pack=True)
-        # The graph is now lowered to top-level MLIR dialects
-        """
+    def lower_to_top_level_ir(self, *, return_runtime_errors=False):
+        """Lower the graph and optionally return private assertion status for JIT."""
+        self._return_runtime_errors = return_runtime_errors
         with ir.Location.unknown(self._ctx):
             fx_importer = GraphImporter(
                 self._body,
@@ -661,8 +653,12 @@ class Graph:
                 verbose=self._verbose,
                 verbose_path=self._verbose_path,
                 enable_external_calls=self._enable_external_calls,
+                return_runtime_errors=return_runtime_errors,
             )
             self._imported_module = fx_importer.import_graph()
+            self._runtime_assertion_messages = tuple(
+                fx_importer.runtime_assertion_messages
+            )
             outputs = fx_importer.get_output_nodes()
             self._outputs = outputs
         self._output_memref = []
@@ -777,7 +773,11 @@ class Graph:
             pm.add("eliminate-empty-tensors")
             pm.add("empty-tensor-to-alloc-tensor")
             pm.add("convert-elementwise-to-linalg")
-            pm.add("one-shot-bufferize{bufferize-function-boundaries}")
+            # The JIT supplies dense, zero-offset NumPy buffers at this boundary.
+            pm.add(
+                "one-shot-bufferize{bufferize-function-boundaries "
+                "function-boundary-type-conversion=identity-layout-map}"
+            )
             pm.add("expand-strided-metadata")
             pm.add("ownership-based-buffer-deallocation")
             pm.add("canonicalize")
@@ -786,9 +786,15 @@ class Graph:
             pm.add("cse")
             pm.add("canonicalize")
             pm.add("func.func(optimize-allocation-liveness)")
-            pm.add("func.func(eliminate-memref-copy)")
-            pm.add("func.func(assume-tight-memref-layout)")
-            pm.add("func.func(staticize-memref-layout)")
+            # A JIT argument can still be read after a functional operation.
+            # The opt-in copy elimination pass assumes that argument storage
+            # can be reused for writable snapshots.
+            # Guard branches intentionally return dynamically ranked result
+            # layouts. These local rewrites do not reconcile SCF result/yield
+            # types, so keep the bufferizer's layouts on guarded graphs.
+            if not self._runtime_assertion_messages:
+                pm.add("func.func(assume-tight-memref-layout)")
+                pm.add("func.func(staticize-memref-layout)")
             pm.add("matmul-vectorization")
             pm.add("convert-linalg-to-affine-loops")
             pm.add("convert-vector-to-scf")
@@ -813,11 +819,9 @@ class Graph:
             pm.add("reconcile-unrealized-casts")
             pm.run(self._imported_module.operation)
 
-    def compile(self):
-        """
-        Compile graph from Buddy Graph to LLVM IR.
-        """
-        self.lower_to_top_level_ir()
+    def compile(self, *, return_runtime_errors=False):
+        """Compile the Buddy graph to LLVM IR."""
+        self.lower_to_top_level_ir(return_runtime_errors=return_runtime_errors)
         self.lower_to_llvm_ir()
 
 
@@ -847,6 +851,7 @@ class GraphImporter:
         verbose=False,
         verbose_path: str | Path | None = None,
         enable_external_calls: bool = False,
+        return_runtime_errors: bool = False,
     ):
         """
         Initializes the buddy Graph importer.
@@ -883,6 +888,8 @@ class GraphImporter:
         # self._module, so that each one is declared once.
         self._external_func_types = {}
         self._external_func_written = {}
+        self._return_runtime_errors = return_runtime_errors
+        self.runtime_assertion_messages = []
 
     def _verbose_output(self):
         if self._verbose_path is None:
@@ -1015,11 +1022,14 @@ class GraphImporter:
             @func.FuncOp.from_py_func(*arguments, name=self._func_name)
             def generated_func(*args):
                 args_list = list(args)
-                func_op = self._module.body.operations[0]
+                block = ir.InsertionPoint.current.block
+                conditions = []
+                payloads = []
                 for node in self._body:
                     if node in extern_func:
                         continue
-                    old_ops = [op for op in func_op.body.blocks[0].operations]
+                    if self._verbose:
+                        old_ops = list(block.operations)
                     if isinstance(node, OutputOp):
                         output_node_args = node.args
                         returns = [
@@ -1034,13 +1044,49 @@ class GraphImporter:
                             (str(node.args[0]), node.args[1])
                         ]
                         self._symbol_table[(str(node.name), 0)] = value
+                    elif isinstance(node, RuntimeAssertOp):
+                        payload = None
+                        if (
+                            self._return_runtime_errors
+                            and "error_value" in node.kwargs
+                        ):
+                            value = self._symbol_table[
+                                (node.kwargs["error_value"], 0)
+                            ]
+                            index = arith.ConstantOp(
+                                ir.IndexType.get(), 0
+                            ).result
+                            payload = tensor.ExtractOp(value, [index]).result
+                        condition, message = lower_assertion(
+                            node, self._symbol_table
+                        )
+                        if self._return_runtime_errors:
+                            conditions.append(condition)
+                            payloads.append(payload)
+                            self.runtime_assertion_messages.append(
+                                (
+                                    node.kwargs["error_formatter"],
+                                    str(payload.type),
+                                )
+                                if payload is not None
+                                else message
+                            )
+                        else:
+                            cf.AssertOp(condition, message)
                     else:
                         self._import_op(node)
-                    new_ops = [op for op in func_op.body.blocks[0].operations]
                     if self._verbose:
-                        self._print_verbose_node(node, old_ops, new_ops)
+                        self._print_verbose_node(
+                            node, old_ops, list(block.operations)
+                        )
 
-                return self._symbol_table.get(("output", 0))
+                output = self._symbol_table.get(("output", 0), [])
+                if conditions:
+                    output = guard_function_results(
+                        block, output, conditions, payloads
+                    )
+                    self._symbol_table[("output", 0)] = output
+                return output
 
             # Generate external function declarations for CallExternalOp nodes (only if enabled)
             if self._enable_external_calls:

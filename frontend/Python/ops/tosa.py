@@ -20,6 +20,7 @@
 
 import array
 from collections.abc import Sequence
+from functools import partial
 
 import buddy_mlir.ir as ir
 import numpy
@@ -84,6 +85,7 @@ from ..graph import (
     BitwiseXorOp,
     BitwiseXorScalarOp,
     CauchyOp,
+    CdistBackwardOp,
     CdistForwardOp,
     CeilOp,
     ClampMaxOp,
@@ -175,12 +177,14 @@ from ..graph import (
     NormScalarOp,
     NormScalarOptDimOp,
     OnesLikeOp,
+    PdistBackwardOp,
     PermuteOp,
     PowScalarOp,
     PowTensorTensorOp,
     ProdOp,
     RandIntLowOp,
     RandpermOp,
+    RangeOp,
     ReciprocalOp,
     # Padding Operations
     ReflectionPad1dOp,
@@ -203,24 +207,11 @@ from ..graph import (
     SignOp,
     SliceOp,
     SoftplusOp,
-    SpecialAiryAiOp,
-    SpecialBesselJ0Op,
-    SpecialBesselJ1Op,
-    SpecialBesselY0Op,
-    SpecialBesselY1Op,
-    SpecialChebyshevPolynomialTOp,
-    SpecialChebyshevPolynomialUOp,
-    SpecialChebyshevPolynomialVOp,
-    SpecialChebyshevPolynomialWOp,
     SpecialEntrOp,
     SpecialErfcxOp,
-    SpecialHermitePolynomialHeOp,
-    SpecialHermitePolynomialHOp,
     SpecialI0eOp,
     SpecialI1eOp,
     SpecialI1Op,
-    SpecialLaguerrePolynomialLOp,
-    SpecialLegendrePolynomialPOp,
     SpecialLogNdtrOp,
     SpecialModifiedBesselK0Op,
     SpecialModifiedBesselK1Op,
@@ -228,12 +219,7 @@ from ..graph import (
     SpecialNdtrOp,
     SpecialScaledModifiedBesselK0Op,
     SpecialScaledModifiedBesselK1Op,
-    SpecialShiftedChebyshevPolynomialTOp,
-    SpecialShiftedChebyshevPolynomialUOp,
-    SpecialShiftedChebyshevPolynomialVOp,
-    SpecialShiftedChebyshevPolynomialWOp,
     SpecialSphericalBesselJ0Op,
-    SpecialZetaOp,
     SplitWithSizesOp,
     SqueezeDimOp,
     SqueezeDimsOp,
@@ -287,6 +273,7 @@ from ._grid_sampler import (
 from ._inter_area import upsample_inter_area2d
 from ._interpolation_backward import upsample_interpolation_backward
 from ._lapack import matrix_sqrth, polar
+from ._logspace import lower_logspace
 from ._nearest_backward import upsample_nearest_backward
 from ._padding_backward import padding_backward
 from ._philox import (
@@ -305,6 +292,7 @@ from ._pool_conv_backward import (
     fractional_max_pool_op,
     indexed_max_pool_backward,
 )
+from ._special_polynomial import lower_polynomial
 from ._sym_metadata import (
     sym_is_contiguous_op,
     sym_numel_op,
@@ -312,6 +300,8 @@ from ._sym_metadata import (
     sym_storage_offset_op,
     sym_stride_op,
 )
+from .special_bessel import airy_ai, bessel
+from .special_zeta import lower_zeta
 from .utils import *
 from .utils import _argument, _index, _integer_sign_cast, _loops
 
@@ -321,8 +311,12 @@ def _build_range_tensor(
     dtype,
     start: int,
     step: int,
+    *,
+    avoid_parallel: bool = False,
 ):
     mlir_dtype = mlir_element_type_get(dtype)
+    if 0 in output_shape and all(d >= 0 for d in output_shape):
+        return tensor.EmptyOp(output_shape, mlir_dtype).result
     tensor_type = ir.RankedTensorType.get(output_shape, mlir_dtype)
     if len(output_shape) != 1:
         numpy_dtype = {
@@ -331,8 +325,13 @@ def _build_range_tensor(
             TensorDType.Float32: numpy.float32,
             TensorDType.Float64: numpy.float64,
             TensorDType.Int8: numpy.int8,
+            TensorDType.Int16: numpy.int16,
             TensorDType.Int32: numpy.int32,
             TensorDType.Int64: numpy.int64,
+            TensorDType.UInt8: numpy.uint8,
+            TensorDType.UInt16: numpy.uint16,
+            TensorDType.UInt32: numpy.uint32,
+            TensorDType.UInt64: numpy.uint64,
             TensorDType.Bool: numpy.bool_,
         }.get(dtype)
         if numpy_dtype is None:
@@ -349,18 +348,44 @@ def _build_range_tensor(
     start_index = arith.ConstantOp(index_type, int(start)).result
     step_index = arith.ConstantOp(index_type, int(step)).result
 
-    @tensor.generate(tensor_type, dynamic_extents=[])
-    def generated(i: index_type):
+    def _compute_element(i):
         value_index = i
         if int(step) != 1:
             value_index = arith.MulIOp(i, step_index).result
         if int(start) != 0:
             value_index = arith.AddIOp(value_index, start_index).result
 
-        if isinstance(mlir_dtype, (ir.FloatType, ir.BF16Type)):
+        if _is_float_type(mlir_dtype):
             value_i64 = arith.IndexCastOp(i64_type, value_index).result
             return arith.SIToFPOp(mlir_dtype, value_i64).result
+        if _is_unsigned_integer_type(mlir_dtype):
+            signless = ir.IntegerType.get_signless(mlir_dtype.width)
+            bits = arith.IndexCastOp(signless, value_index).result
+            return _integer_sign_cast(bits, mlir_dtype)
         return arith.IndexCastOp(mlir_dtype, value_index).result
+
+    if avoid_parallel:
+        init = tensor.EmptyOp(output_shape, mlir_dtype).result
+        op = linalg.GenericOp(
+            [tensor_type],
+            [],
+            [init],
+            ir.ArrayAttr.get(
+                [ir.AffineMapAttr.get(ir.AffineMap.get_identity(1))]
+            ),
+            ir.ArrayAttr.get(
+                [ir.Attribute.parse("#linalg.iterator_type<parallel>")]
+            ),
+        )
+        block = op.regions[0].blocks.append(mlir_dtype)
+        with ir.InsertionPoint(block):
+            idx = linalg.IndexOp(0).result
+            linalg.YieldOp([_compute_element(idx)])
+        return op.result
+
+    @tensor.generate(tensor_type, dynamic_extents=[])
+    def generated(i: index_type):
+        return _compute_element(i)
 
     return generated
 
@@ -393,7 +418,22 @@ def _gen_arith_binary_op(input1, input2, op_func):
 
     broadcasted_result_shp = []
     for dim1, dim2 in zip(norm_input1_shape, norm_input2_shape):
-        broadcasted_result_shp.append(max(dim1, dim2))
+        # A singleton broadcasts to the other extent, including zero.
+        if dim1 == 1:
+            broadcasted_result_shp.append(dim2)
+        elif dim2 == 1:
+            broadcasted_result_shp.append(dim1)
+        else:
+            broadcasted_result_shp.append(max(dim1, dim2))
+
+    result_element_type = ir.RankedTensorType(input1.type).element_type
+    if 0 in broadcasted_result_shp and all(
+        extent >= 0 for extent in broadcasted_result_shp
+    ):
+        # A static empty result has no elements to evaluate. The TOSA
+        # elementwise operators reject zero extents in their operands.
+        return tensor.EmptyOp(broadcasted_result_shp, result_element_type)
+
     if input1_shape != norm_input1_shape:
         input1 = tosa.ReshapeOp(
             input1, _create_shape_operand(norm_input1_shape)
@@ -403,7 +443,39 @@ def _gen_arith_binary_op(input1, input2, op_func):
             input2, _create_shape_operand(norm_input2_shape)
         ).result
 
-    result_element_type = ir.RankedTensorType(input1.type).element_type
+    if _is_unsigned_integer_type(result_element_type) and op_func in (
+        tosa.AddOp,
+        tosa.SubOp,
+        tosa.MulOp,
+    ):
+        signless_elem = ir.IntegerType.get_signless(result_element_type.width)
+        input1_s = _map_elements(
+            input1,
+            signless_elem,
+            lambda e: _integer_sign_cast(e, signless_elem),
+        )
+        input2_s = _map_elements(
+            input2,
+            signless_elem,
+            lambda e: _integer_sign_cast(e, signless_elem),
+        )
+        signless_tensor_type = ir.RankedTensorType.get(
+            broadcasted_result_shp, signless_elem
+        )
+        if op_func == tosa.MulOp:
+            shift = _create_mul_shift_operand()
+            res_s = op_func(
+                signless_tensor_type, input1_s, input2_s, shift
+            ).result
+        else:
+            res_s = op_func(signless_tensor_type, input1_s, input2_s).result
+        mapped = _map_elements(
+            res_s,
+            result_element_type,
+            lambda e: _integer_sign_cast(e, result_element_type),
+        )
+        return mapped.owner if hasattr(mapped, "owner") else mapped
+
     result_tensor_type = ir.RankedTensorType.get(
         broadcasted_result_shp, result_element_type
     )
@@ -416,11 +488,36 @@ def _gen_arith_binary_op(input1, input2, op_func):
     return op
 
 
+def _cast_binary_operand(value, element_type):
+    input_type = ir.RankedTensorType(value.type)
+    src_elem = input_type.element_type
+    if src_elem == element_type:
+        return value
+    shape = list(input_type.shape)
+    if 0 in shape and all(extent >= 0 for extent in shape):
+        return tensor.EmptyOp(shape, element_type).result
+    if (
+        _is_unsigned_integer_type(src_elem)
+        or _is_unsigned_integer_type(element_type)
+        or isinstance(src_elem, ir.ComplexType)
+        or isinstance(element_type, ir.ComplexType)
+        or str(src_elem) == "i16"
+        or str(element_type) == "i16"
+        or {str(src_elem), str(element_type)} == {"f16", "bf16"}
+    ):
+        return _unsigned_cast(value, element_type)
+    return tosa.CastOp(
+        ir.RankedTensorType.get(shape, element_type), value
+    ).result
+
+
 def _scalar_to_tensor(
     scalar: float | int, element_type: ir.Type, shape: list[int]
 ):
     """Convert scalers to cooresponding tensors since MLIR
     doesn't support operation between scalers and tensors."""
+    if 0 in shape and all(extent >= 0 for extent in shape):
+        return tensor.EmptyOp(list(shape), element_type).result
     if _is_float_type(element_type):
         element = ir.FloatAttr.get(element_type, float(scalar))
     else:
@@ -459,11 +556,9 @@ def _normalize_binary_operator_args(arg1, arg2):
         is_float2 = isinstance(et2, (ir.FloatType, ir.BF16Type))
         if et1 != et2:
             if is_float1 and isinstance(et2, ir.IntegerType):
-                cast_type = ir.RankedTensorType.get(list(t2.shape), et1)
-                arg2 = tosa.CastOp(cast_type, arg2).result
+                arg2 = _cast_binary_operand(arg2, et1)
             elif is_float2 and isinstance(et1, ir.IntegerType):
-                cast_type = ir.RankedTensorType.get(list(t1.shape), et2)
-                arg1 = tosa.CastOp(cast_type, arg1).result
+                arg1 = _cast_binary_operand(arg1, et2)
         return arg1, arg2
     elif (isinstance(arg1, float) or isinstance(arg1, int)) and (
         isinstance(arg2, float) or isinstance(arg2, int)
@@ -781,24 +876,19 @@ def add_op(node: AddOp, symbol_table):
     dtype = node.tensor_meta["dtype"]
     mlir_dtype = mlir_element_type_get(dtype)
     if isinstance(node.args[0], str) and isinstance(node.args[1], str):
-        input1_dtype = ir.RankedTensorType(input1.type).element_type
-        input2_dtype = ir.RankedTensorType(input2.type).element_type
-        if input1_dtype != mlir_dtype:
-            input1 = tosa.CastOp(
-                ir.RankedTensorType.get(
-                    ir.RankedTensorType(input1.type).shape,
-                    mlir_dtype,
-                ),
-                input1,
-            ).result
-        if input2_dtype != mlir_dtype:
-            input2 = tosa.CastOp(
-                ir.RankedTensorType.get(
-                    ir.RankedTensorType(input2.type).shape,
-                    mlir_dtype,
-                ),
-                input2,
-            ).result
+        input1 = _cast_binary_operand(input1, mlir_dtype)
+        input2 = _cast_binary_operand(input2, mlir_dtype)
+    alpha = _argument(node, 2, "alpha", 1)
+    if not isinstance(alpha, (int, float)):
+        raise NotImplementedError("TOSA add alpha must be a real scalar")
+    if isinstance(mlir_dtype, ir.IntegerType) and isinstance(alpha, float):
+        raise NotImplementedError(
+            "TOSA add alpha must be integral for integer output"
+        )
+    if alpha != 1:
+        input1, input2 = _normalize_binary_operator_args(input1, input2)
+        scaled = _gen_arith_binary_op(input2, alpha, tosa.MulOp)
+        input2 = scaled.result if hasattr(scaled, "result") else scaled
     return _gen_arith_binary_op(input1, input2, tosa.AddOp)
 
 
@@ -929,122 +1019,133 @@ def sub_op(node: SubOp, symbol_table):
     dtype = node.tensor_meta["dtype"]
     mlir_dtype = mlir_element_type_get(dtype)
     if isinstance(node.args[0], str) and isinstance(node.args[1], str):
-        input1_dtype = ir.RankedTensorType(input1.type).element_type
-        input2_dtype = ir.RankedTensorType(input2.type).element_type
-        if input1_dtype != mlir_dtype:
-            input1 = tosa.CastOp(
-                ir.RankedTensorType.get(
-                    ir.RankedTensorType(input1.type).shape,
-                    mlir_dtype,
-                ),
-                input1,
-            ).result
-        if input2_dtype != mlir_dtype:
-            input2 = tosa.CastOp(
-                ir.RankedTensorType.get(
-                    ir.RankedTensorType(input2.type).shape,
-                    mlir_dtype,
-                ),
-                input2,
-            ).result
+        input1 = _cast_binary_operand(input1, mlir_dtype)
+        input2 = _cast_binary_operand(input2, mlir_dtype)
+    alpha = _argument(node, 2, "alpha", 1)
+    if not isinstance(alpha, (int, float)):
+        raise NotImplementedError("TOSA sub alpha must be a real scalar")
+    if isinstance(mlir_dtype, ir.IntegerType) and isinstance(alpha, float):
+        raise NotImplementedError(
+            "TOSA sub alpha must be integral for integer output"
+        )
+    if alpha != 1:
+        input1, input2 = _normalize_binary_operator_args(input1, input2)
+        scaled = _gen_arith_binary_op(input2, alpha, tosa.MulOp)
+        input2 = scaled.result if hasattr(scaled, "result") else scaled
     return _gen_arith_binary_op(input1, input2, tosa.SubOp)
 
 
 def mul_op(node: MulOp, symbol_table):
-    """
-    Import tensor division operation.
-    From buddy graph ir's `DivOp` operator to MLIR TOSA `div` operation.
-    """
-
-    def _inner_op(result_type, input1, input2):
-        shift = _create_mul_shift_operand()
-        return tosa.MulOp(result_type, input1, input2, shift)
-
+    """Lower tensor multiplication with dtype promotion and scalar operands."""
+    result_element_type = mlir_element_type_get(node.tensor_meta["dtype"])
     output_shape = list(node.tensor_meta["shape"])
-    dtype = node.tensor_meta["dtype"]
-    mlir_dtype = mlir_element_type_get(dtype)
-
-    if isinstance(node.args[0], str):
-        input1 = symbol_table.get((str(node.args[0]), 0), node.args[0])
-    else:
-        data = [node.args[0]]
-        input1_shape = numpy.array(data).shape
-        tensor_type = ir.RankedTensorType.get(input1_shape, mlir_dtype)
-        element = mlir_element_attr_get(dtype, node.args[0])
-        attr = ir.DenseElementsAttr.get_splat(tensor_type, element)
-        input2 = arith.ConstantOp(tensor_type, attr).result
-
-    if isinstance(node.args[1], str):
-        input2 = symbol_table.get((str(node.args[1]), 0), node.args[1])
-    else:
-        data = [node.args[1]]
-        input2_shape = numpy.array(data).shape
-        tensor_type = ir.RankedTensorType.get(input2_shape, mlir_dtype)
-        element = mlir_element_attr_get(dtype, node.args[1])
-        attr = ir.DenseElementsAttr.get_splat(tensor_type, element)
-        input2 = arith.ConstantOp(tensor_type, attr).result
-
-    input1_dtype = ir.RankedTensorType(input1.type).element_type
-    input2_dtype = ir.RankedTensorType(input2.type).element_type
-    if input1_dtype != mlir_dtype:
-        input1 = tosa.CastOp(
-            ir.RankedTensorType.get(
-                ir.RankedTensorType(input1.type).shape,
-                mlir_dtype,
-            ),
-            input1,
-        ).result
-    if input2_dtype != mlir_dtype:
-        input2 = tosa.CastOp(
-            ir.RankedTensorType.get(
-                ir.RankedTensorType(input2.type).shape,
-                mlir_dtype,
-            ),
-            input2,
-        ).result
-
-    return _gen_arith_binary_op(input1, input2, _inner_op)
+    if 0 in output_shape and all(dim >= 0 for dim in output_shape):
+        return tensor.EmptyOp(output_shape, result_element_type)
+    operands = [
+        _cast_binary_operand(symbol_table[(arg, 0)], result_element_type)
+        if isinstance(arg, str)
+        else _scalar_to_tensor(arg, result_element_type, [])
+        for arg in node.args[:2]
+    ]
+    return _gen_arith_binary_op(*operands, tosa.MulOp)
 
 
 def div_op(node: DivOp, symbol_table):
     """
     Import tensor division operation.
-    From buddy graph ir's `DivOp` operator to MLIR TOSA `div` operation.
+    From buddy graph ir's `DivOp` operator to MLIR division operation.
     """
+    is_runtime_jit = getattr(
+        getattr(node, "_graph", None), "_return_runtime_errors", False
+    )
 
     def _inner_op(result_type, input1, input2):
-        shift = _create_mul_shift_operand()
-        reciprocal = tosa.ReciprocalOp(input2.type, input2).result
-        return tosa.MulOp(result_type, input1, reciprocal, shift)
+        output_type = ir.RankedTensorType(result_type)
+        shape = list(output_type.shape)
+        if 0 in shape and all(dim >= 0 for dim in shape):
+            return tensor.EmptyOp(shape, output_type.element_type)
+        if not is_runtime_jit and str(output_type.element_type) == "f32":
+            shift = _create_mul_shift_operand()
+            reciprocal = tosa.ReciprocalOp(input2.type, input2).result
+            return tosa.MulOp(result_type, input1, reciprocal, shift)
+        rank = len(shape)
+        maps = []
+        for operand in (input1, input2):
+            operand_shape = ir.RankedTensorType(operand.type).shape
+            exprs = [
+                ir.AffineConstantExpr.get(0)
+                if extent == 1
+                else ir.AffineDimExpr.get(axis)
+                for axis, extent in enumerate(operand_shape)
+            ]
+            maps.append(ir.AffineMapAttr.get(ir.AffineMap.get(rank, 0, exprs)))
+        maps.append(ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank)))
+        op = linalg.GenericOp(
+            [output_type],
+            [input1, input2],
+            [tensor.EmptyOp(shape, output_type.element_type).result],
+            ir.ArrayAttr.get(maps),
+            ir.ArrayAttr.get(
+                [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+            ),
+        )
+        block = op.regions[0].blocks.append(
+            *[
+                ir.RankedTensorType(operand.type).element_type
+                for operand in (input1, input2)
+            ]
+            + [output_type.element_type],
+        )
+        with ir.InsertionPoint(block):
+            acc_type = (
+                ir.F32Type.get()
+                if str(output_type.element_type) in {"f16", "bf16"}
+                else output_type.element_type
+            )
+            operands = []
+            for value in block.arguments[:2]:
+                if value.type == acc_type:
+                    operands.append(value)
+                elif str(value.type) in {"f16", "bf16"} or (
+                    str(value.type) == "f32" and str(acc_type) == "f64"
+                ):
+                    operands.append(arith.ExtFOp(acc_type, value).result)
+                else:
+                    operands.append(arith.TruncFOp(acc_type, value).result)
+            if isinstance(acc_type, ir.IntegerType):
+                if acc_type.is_unsigned:
+                    signless = ir.IntegerType.get_signless(acc_type.width)
+                    q_s = arith.DivUIOp(
+                        _integer_sign_cast(operands[0], signless),
+                        _integer_sign_cast(operands[1], signless),
+                    ).result
+                    quotient = _integer_sign_cast(q_s, acc_type)
+                else:
+                    quotient = arith.DivSIOp(*operands).result
+            else:
+                quotient = arith.DivFOp(*operands).result
+            if quotient.type != output_type.element_type:
+                quotient = arith.TruncFOp(
+                    output_type.element_type, quotient
+                ).result
+            linalg.YieldOp([quotient])
+        return op
 
     input1 = symbol_table.get((str(node.args[0]), 0), node.args[0])
     input2 = symbol_table.get((str(node.args[1]), 0), node.args[1])
 
-    # PyTorch integer division returns float32. Cast any integer tensor inputs to
-    # float32 so tosa.reciprocal is legalizable and the result type matches Torch
-    # semantics (true division).
-    def _is_int_tensor(value: object) -> bool:
-        if not isinstance(value, ir.Value):
-            return False
-        element_type = ir.RankedTensorType(value.type).element_type
-        return isinstance(element_type, ir.IntegerType)
+    from .linalg import _cast_copy_tensor
 
-    if _is_int_tensor(input1) or _is_int_tensor(input2):
-        f32 = ir.F32Type.get()
-        if isinstance(input1, ir.Value):
-            in1_ty = ir.RankedTensorType.get(
-                list(ir.RankedTensorType(input1.type).shape), f32
-            )
-            input1 = tosa.CastOp(in1_ty, input1).result
-        elif isinstance(input1, int):
-            input1 = float(input1)
-        if isinstance(input2, ir.Value):
-            in2_ty = ir.RankedTensorType.get(
-                list(ir.RankedTensorType(input2.type).shape), f32
-            )
-            input2 = tosa.CastOp(in2_ty, input2).result
-        elif isinstance(input2, int):
-            input2 = float(input2)
+    result_element = mlir_element_type_get(node.tensor_meta["dtype"])
+
+    def promote(value):
+        if isinstance(value, ir.Value):
+            typ = ir.RankedTensorType(value.type)
+            if typ.element_type != result_element:
+                return _cast_copy_tensor(value, list(typ.shape), result_element)
+        return value
+
+    input1, input2 = promote(input1), promote(input2)
 
     return _gen_arith_binary_op(input1, input2, _inner_op)
 
@@ -1194,43 +1295,52 @@ def logical_not_op(node: LogicalNotOp, symbol_table):
 
 
 def clamp_op(node: ClampOp, symbol_table):
-    """
-    Import elementwise clamp operation.
-    From buddy graph ir's `ClampOp` operator to MLIR TOSA `clamp` operation.
-    Clamps all elements in input into the range [min, max].
-    """
-    input1 = symbol_table.get((str(node.args[0]), 0))
-    min_val = (
-        node.args[1]
-        if len(node.args) > 1 and node.args[1] is not None
-        else float("-inf")
-    )
-    max_val = (
-        node.args[2]
-        if len(node.args) > 2 and node.args[2] is not None
-        else float("inf")
-    )
+    """Clamp a tensor with scalar bounds in its promoted element type."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    minimum = node.args[1] if len(node.args) > 1 else node.kwargs.get("min")
+    maximum = node.args[2] if len(node.args) > 2 else node.kwargs.get("max")
+    element = mlir_element_type_get(node.tensor_meta["dtype"])
+    source = _cast_binary_operand(source, element)
+    shape = list(ir.RankedTensorType(source.type).shape)
+    if 0 in shape and all(d >= 0 for d in shape):
+        return tensor.EmptyOp(shape, element)
+    if _is_float_type(element):
+        lower = float("-inf") if minimum is None else float(minimum)
+        upper = float("inf") if maximum is None else float(maximum)
+        lower_attr = ir.FloatAttr.get(element, lower)
+        upper_attr = ir.FloatAttr.get(element, upper)
+        return tosa.ClampOp(source.type, source, lower_attr, upper_attr)
+    if _is_unsigned_integer_type(element):
+        max_bound = (1 << element.width) - 1
+        lo_val = 0 if minimum is None else max(0, min(max_bound, int(minimum)))
+        hi_val = (
+            max_bound
+            if maximum is None
+            else max(0, min(max_bound, int(maximum)))
+        )
+        signless = ir.IntegerType.get_signless(element.width)
+        lo_c = arith.ConstantOp(signless, lo_val).result
+        hi_c = arith.ConstantOp(signless, hi_val).result
 
-    sizes = ir.RankedTensorType(input1.type).shape
-    result_element_type = ir.RankedTensorType(input1.type).element_type
-    result_tensor_type = ir.RankedTensorType.get(sizes, result_element_type)
+        def _clamp_ui(val):
+            bits = _integer_sign_cast(val, signless)
+            clamped_lo = arith.MaxUIOp(bits, lo_c).result
+            clamped = arith.MinUIOp(clamped_lo, hi_c).result
+            return _integer_sign_cast(clamped, element)
 
-    # TOSA ClampOp requires min/max as attributes
-    min_fp = ir.FloatAttr.get(ir.F32Type.get(), float(min_val))
-    max_fp = ir.FloatAttr.get(ir.F32Type.get(), float(max_val))
-    min_int = ir.IntegerAttr.get(
-        ir.IntegerType.get_signless(64),
-        int(min_val) if min_val != float("-inf") else -(2**63 - 1),
+        return _map_elements(source, element, _clamp_ui)
+    limit = 1 << (element.width - 1)
+    lo_int = (
+        -limit if minimum is None else max(-limit, min(limit - 1, int(minimum)))
     )
-    max_int = ir.IntegerAttr.get(
-        ir.IntegerType.get_signless(64),
-        int(max_val) if max_val != float("inf") else 2**63 - 1,
+    hi_int = (
+        limit - 1
+        if maximum is None
+        else max(-limit, min(limit - 1, int(maximum)))
     )
-
-    op = tosa.ClampOp(
-        result_tensor_type, input1, min_int, max_int, min_fp, max_fp
-    )
-    return op
+    lower_attr = ir.IntegerAttr.get(element, lo_int)
+    upper_attr = ir.IntegerAttr.get(element, hi_int)
+    return tosa.ClampOp(source.type, source, lower_attr, upper_attr)
 
 
 def logical_and_op(node: LogicalAndOp, symbol_table):
@@ -2585,6 +2695,31 @@ def constant_pad_nd_op(node: ConstantPadNdOp, symbol_table):
         tosa_padding.append(before)
         tosa_padding.append(after)
 
+    # TOSA pad does not model negative padding. Crop those dimensions first,
+    # so lowering never constructs a subview with negative source offsets.
+    if any(p < 0 for p in tosa_padding):
+        offsets = [max(-tosa_padding[2 * i], 0) for i in range(ndim)]
+        cropped_shape = [
+            input_shape[i] - offsets[i] - max(-tosa_padding[2 * i + 1], 0)
+            for i in range(ndim)
+        ]
+        if any(size < 0 for size in cropped_shape):
+            raise ValueError("negative padding crops beyond the input shape")
+        input1 = tensor.ExtractSliceOp(
+            ir.RankedTensorType.get(cropped_shape, input_dtype),
+            input1,
+            [],
+            [],
+            [],
+            ir._denseI64ArrayAttr(offsets, None),
+            ir._denseI64ArrayAttr(cropped_shape, None),
+            ir._denseI64ArrayAttr([1] * ndim, None),
+        ).result
+        input_shape = cropped_shape
+        tosa_padding = [max(p, 0) for p in tosa_padding]
+        if all(p == 0 for p in tosa_padding):
+            return input1
+
     # Create padding shape operand for tosa.pad.
     # TOSA expects a `!tosa.shape<2*rank>` value with Index element type.
     pad_const = _create_shape_operand(tosa_padding)
@@ -2936,70 +3071,10 @@ def select_op(node: SelectOp, symbol_table):
 
 
 def slice_op(node: SliceOp, symbol_table):
-    """
-    Import the slice operation.
-    From buddy graph ir's `SliceOp` operator to MLIR TOSA `extract_slice`
-    operation.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    dim = node.args[1]
-    start_idx = node.args[2]
-    end_idx = node.args[3]
+    """Lower an ATen slice using the shared strided slice implementation."""
+    from .linalg import slice_op as linalg_slice_op
 
-    sizes = ir.RankedTensorType(input_tensor.type).shape
-    dtype = node.tensor_meta["dtype"]
-    mlir_dtype = mlir_element_type_get(dtype)
-    output_shape = list(node.tensor_meta["shape"])
-
-    rank_diff = len(output_shape) - len(sizes)
-    if rank_diff > 0:
-        expanded_shape = [1] * rank_diff + list(sizes)
-        shape_operand = _create_shape_operand(expanded_shape)
-        input_tensor = tosa.ReshapeOp(input_tensor, shape_operand).result
-        sizes = expanded_shape
-
-    if start_idx < 0:
-        start_idx += sizes[dim]
-
-    if end_idx < 0:
-        end_idx += sizes[dim]
-
-    if start_idx < 0:
-        start_idx = 0
-    elif start_idx >= sizes[dim]:
-        start_idx = sizes[dim]
-
-    if end_idx < start_idx:
-        end_idx = start_idx
-    elif end_idx >= sizes[dim]:
-        end_idx = sizes[dim]
-
-    new_sizes = [x for x in sizes]
-    new_sizes[dim] = end_idx - start_idx
-    new_sizes_attr = ir._denseI64ArrayAttr(new_sizes, None)
-
-    offsets = [0] * len(sizes)
-    offsets[dim] = start_idx
-    offsets_attr = ir._denseI64ArrayAttr(offsets, None)
-
-    strides = [1] * len(sizes)
-    strides_attr = ir._denseI64ArrayAttr(strides, None)
-
-    extract_slice_result_type = ir.RankedTensorType.get(new_sizes, mlir_dtype)
-    if new_sizes == sizes:
-        return input_tensor
-    op = tensor.ExtractSliceOp(
-        extract_slice_result_type,
-        input_tensor,
-        [],
-        [],
-        [],
-        offsets_attr,
-        new_sizes_attr,
-        strides_attr,
-    )
-
-    return op
+    return linalg_slice_op(node, symbol_table)
 
 
 def _map_elements(value, result_type, convert):
@@ -3471,25 +3546,21 @@ def var_mean_op(node: VarMeanOp, symbol_table):
 
 
 def permute_op(node: PermuteOp, symbol_table):
-    """
-    Import the permute operation.
-    From buddy graph ir's `PermuteOp` operator to MLIR TOSA `transpose`
-    operation.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    perm = node.args[1]
-    perms_attr = _create_permutation_attr(perm)
-    result_element_type = ir.RankedTensorType(input_tensor.type).element_type
-    init_shape = ir.RankedTensorType(input_tensor.type).shape
-    new_shape = []
-    for perm_item in perm:
-        new_shape.append(init_shape[perm_item])
-
-    permute_result_type = ir.RankedTensorType.get(
-        new_shape, result_element_type
+    """Normalize PyTorch's negative axes before emitting a TOSA permutation."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    source_type = ir.RankedTensorType(source.type)
+    shape = list(source_type.shape)
+    rank = len(shape)
+    axes = [axis + rank if axis < 0 else axis for axis in node.args[1]]
+    identity = list(range(rank))
+    if sorted(axes) != identity:
+        raise ValueError("permute expects each input axis exactly once")
+    if axes == identity:
+        return source
+    output_type = ir.RankedTensorType.get(
+        [shape[axis] for axis in axes], source_type.element_type
     )
-    permute_op = tosa.TransposeOp(permute_result_type, input_tensor, perms_attr)
-    return permute_op
+    return tosa.TransposeOp(output_type, source, _create_permutation_attr(axes))
 
 
 def embedding_op(node: EmbeddingOp, symbol_table):
@@ -3646,12 +3717,19 @@ def sum_op(node: SumDimOp, symbol_table):
         if isinstance(input_dtype, ir.IntegerType):
             target_element_type = ir.IntegerType.get_signless(64)
 
-    if target_element_type != input_dtype:
-        cast_type = ir.RankedTensorType.get(input_shape, target_element_type)
-        input_tensor = tosa.CastOp(cast_type, input_tensor).result
+    output_shape = list(node.tensor_meta["shape"])
+    if 0 in input_shape and all(extent >= 0 for extent in input_shape):
+        if 0 in output_shape:
+            return tensor.EmptyOp(output_shape, target_element_type).result
+        return _scalar_to_tensor(0, target_element_type, output_shape)
 
-    # Handle None dims (reduce over all dimensions)
-    if reduce_sum_dims is None:
+    if target_element_type != input_dtype:
+        input_tensor = _cast_binary_operand(input_tensor, target_element_type)
+
+    # Handle None or empty dims (reduce over all dimensions)
+    if reduce_sum_dims is None or (
+        isinstance(reduce_sum_dims, (list, tuple)) and not reduce_sum_dims
+    ):
         reduce_sum_dims = list(range(dim_cnt))
 
     if isinstance(reduce_sum_dims, int):
@@ -3667,7 +3745,6 @@ def sum_op(node: SumDimOp, symbol_table):
         )
         result = tosa.ReduceSumOp(result, reduce_dim_attr).results[0]
 
-    output_shape = list(node.tensor_meta["shape"])
     if list(ir.RankedTensorType(result.type).shape) != output_shape:
         result = tosa.ReshapeOp(
             result, _create_shape_operand(output_shape)
@@ -3814,6 +3891,113 @@ def maxpool2d_op(node: MaxPool2dOp, symbol_table):
     return op
 
 
+def _convolution_permute(value, axes):
+    source_type = ir.RankedTensorType(value.type)
+    shape = [source_type.shape[axis] for axis in axes]
+    result_type = ir.RankedTensorType.get(shape, source_type.element_type)
+    return tosa.TransposeOp(
+        result_type, value, _create_permutation_attr(axes)
+    ).result
+
+
+def _convolution_channel_slice(value, axis, start, count):
+    value_type = ir.RankedTensorType(value.type)
+    sizes = list(value_type.shape)
+    offsets = [0] * len(sizes)
+    offsets[axis] = start
+    sizes[axis] = count
+    result_type = ir.RankedTensorType.get(sizes, value_type.element_type)
+    return tosa.SliceOp(
+        result_type,
+        value,
+        _create_shape_operand(offsets),
+        _create_shape_operand(sizes),
+    ).result
+
+
+def _convolution3d(
+    source, weight, bias, output_shape, stride, padding, dilation, groups
+):
+    """Lower NCDHW grouped cross-correlation using NDHWC TOSA convolutions."""
+    source = _convolution_permute(source, [0, 2, 3, 4, 1])
+    weight = _convolution_permute(weight, [0, 2, 3, 4, 1])
+    source_shape = list(ir.RankedTensorType(source.type).shape)
+    weight_shape = list(ir.RankedTensorType(weight.type).shape)
+    target_shape = [output_shape[i] for i in (0, 2, 3, 4, 1)]
+    element = ir.RankedTensorType(source.type).element_type
+    if len(padding) == 1:
+        padding = list(padding) * 3
+
+    # TOSA requires an integral stride extent. Pad only the end of each axis,
+    # then crop the one extra output position where PyTorch rounds down.
+    pads = []
+    full_spatial = list(target_shape[1:4])
+    for i, (extent, kernel, step, pad, spacing) in enumerate(
+        zip(source_shape[1:4], weight_shape[1:4], stride, padding, dilation)
+    ):
+        remainder = (extent + 2 * pad - (kernel - 1) * spacing - 1) % step
+        pads.extend((pad, pad + (step - remainder if remainder else 0)))
+        if remainder:
+            full_spatial[i] += 1
+
+    input_zp = _create_zero_point_tensor(source)
+    weight_zp = _create_zero_point_tensor(weight)
+    group_inputs = source_shape[-1] // groups
+    group_outputs = weight_shape[0] // groups
+    group_shape = [target_shape[0], *full_spatial, group_outputs]
+    group_type = ir.RankedTensorType.get(group_shape, element)
+    accumulator = (
+        ir.F32Type.get()
+        if isinstance(element, (ir.F16Type, ir.BF16Type))
+        else element
+    )
+    pad_attr = ir._denseI64ArrayAttr(pads, None)
+    stride_attr = ir._denseI64ArrayAttr(stride, None)
+    dilation_attr = ir._denseI64ArrayAttr(dilation, None)
+    outputs = []
+    for group in range(groups):
+        if groups == 1:
+            group_source, group_weight, group_bias = source, weight, bias
+        else:
+            in_start, out_start = group * group_inputs, group * group_outputs
+            group_source = _convolution_channel_slice(
+                source, 4, in_start, group_inputs
+            )
+            group_weight = _convolution_channel_slice(
+                weight, 0, out_start, group_outputs
+            )
+            group_bias = _convolution_channel_slice(
+                bias, 0, out_start, group_outputs
+            )
+        outputs.append(
+            tosa.Conv3DOp(
+                group_type,
+                group_source,
+                group_weight,
+                group_bias,
+                input_zp,
+                weight_zp,
+                pad_attr,
+                stride_attr,
+                dilation_attr,
+                ir.TypeAttr.get(accumulator),
+            ).result
+        )
+    if groups == 1:
+        result = outputs[0]
+    else:
+        result = tosa.ConcatOp(outputs, 4).result
+    if full_spatial != target_shape[1:4]:
+        final_type = ir.RankedTensorType.get(target_shape, element)
+        result = tosa.SliceOp(
+            final_type,
+            result,
+            _create_shape_operand([0] * 5),
+            _create_shape_operand(target_shape),
+        ).result
+    return _convolution_permute(result, [0, 4, 1, 2, 3])
+
+
 # TODO: Rename convolution2d_op -> convolution_op
 def convolution2d_op(node: Conv2dOp, symbol_table):
     """
@@ -3850,6 +4034,24 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
     result_element_type = mlir_element_type_get(dtype)
     out_shape = node.tensor_meta["shape"]
     acc_type = ir.TypeAttr.get(result_element_type)
+    layout = node._layout
+    grouped_1d_shape = None
+    if len(weight_shape) == 3 and groups != 1 and not is_kernel_transposed:
+        # A unit-height axis reuses the same grouped kernel as ordinary 2D.
+        input_shape = [*input_shape[:2], 1, input_shape[2]]
+        weight_shape = [*weight_shape[:2], 1, weight_shape[2]]
+        input_val = tosa.ReshapeOp(
+            input_val, _create_shape_operand(input_shape)
+        ).result
+        weight_val = tosa.ReshapeOp(
+            weight_val, _create_shape_operand(weight_shape)
+        ).result
+        grouped_1d_shape = out_shape
+        out_shape = [*out_shape[:2], 1, out_shape[2]]
+        stride = [1, *stride]
+        input_padding = [0, *input_padding]
+        dilation = [1, *dilation]
+        layout = "NCHW_FCHW"
 
     # Prepare Depthwise Conv2D information
     is_grouped = (list(weight_shape)[1] == 1) and (groups != 1)
@@ -3876,6 +4078,22 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
     else:
         bias_tensor = symbol_table.get((str(bias), 0))
 
+    if len(weight_shape) == 5:
+        if is_kernel_transposed:
+            raise NotImplementedError(
+                "transposed Conv3D is lowered by decomposition"
+            )
+        return _convolution3d(
+            input_val,
+            weight_val,
+            bias_tensor,
+            out_shape,
+            stride,
+            input_padding,
+            dilation,
+            groups,
+        )
+
     # Prepare attributes.
     dilation_attr = ir._denseI64ArrayAttr(dilation, None)
     stride_attr = ir._denseI64ArrayAttr(stride, None)
@@ -3896,7 +4114,7 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
 
         extra_out_h = 0
         extra_out_w = 0
-        if node._layout.find("NCHW") != -1:
+        if layout.find("NCHW") != -1:
             input_h = int(input_shape[2])
             input_w = int(input_shape[3])
         else:
@@ -3928,7 +4146,7 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
         # Prepare input_padding attributes.
         input_padding_attr = ir._denseI64ArrayAttr(input_padding, None)
         # If the input layout is NCHW, then convert to NHWC.
-        if node._layout.find("NCHW") != -1:
+        if layout.find("NCHW") != -1:
             perm_list = [0, 2, 3, 1]
             perms_attr = _create_permutation_attr(perm_list)
             perm_shape = []
@@ -3943,7 +4161,7 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
                 permute_result_type, input_val, perms_attr
             ).result
         # If the output layout is NCHW, then convert to NHWC
-        if node._layout.find("NCHW") != -1:
+        if layout.find("NCHW") != -1:
             perm_shape = []
             perm_shape.append(out_shape[0])
             perm_shape.append(out_shape[2])
@@ -3963,7 +4181,7 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
         if is_depthwise is True:
             # If groups == in_channels,out_channels == in_channels
             weight_depthwise = weight_val
-            if node._layout.find("FCHW") != -1:
+            if layout.find("FCHW") != -1:
                 perm_list = [2, 3, 0, 1]
                 perms_attr = _create_permutation_attr(perm_list)
                 perm_shape = []
@@ -4015,7 +4233,7 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
                 )
             # Generic Conv2D Operation.
             else:
-                if node._layout.find("FCHW") != -1:
+                if layout.find("FCHW") != -1:
                     perm_list = [0, 2, 3, 1]
                     perms_attr = _create_permutation_attr(perm_list)
                     perm_shape = []
@@ -4033,19 +4251,53 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
                     ).result
                 input_zp = _create_zero_point_tensor(input_val)
                 weight_zp = _create_zero_point_tensor(weight_val)
-                conv_op = tosa.Conv2DOp(
-                    output_type,
-                    input_val,
-                    weight_val,
-                    bias_tensor,
-                    input_zp,
-                    weight_zp,
-                    input_padding_attr,
-                    stride_attr,
-                    dilation_attr,
-                    acc_type,
-                )
-                op = conv_op
+                if groups == 1:
+                    op = tosa.Conv2DOp(
+                        output_type,
+                        input_val,
+                        weight_val,
+                        bias_tensor,
+                        input_zp,
+                        weight_zp,
+                        input_padding_attr,
+                        stride_attr,
+                        dilation_attr,
+                        acc_type,
+                    )
+                else:
+                    in_per_group = in_channels // groups
+                    out_per_group = out_channels // groups
+                    group_type = ir.RankedTensorType.get(
+                        [*conv_out_shape[:-1], out_per_group],
+                        result_element_type,
+                    )
+                    grouped = []
+                    for group in range(groups):
+                        in_start, out_start = (
+                            group * in_per_group,
+                            group * out_per_group,
+                        )
+                        grouped.append(
+                            tosa.Conv2DOp(
+                                group_type,
+                                _convolution_channel_slice(
+                                    input_val, 3, in_start, in_per_group
+                                ),
+                                _convolution_channel_slice(
+                                    weight_val, 0, out_start, out_per_group
+                                ),
+                                _convolution_channel_slice(
+                                    bias_tensor, 0, out_start, out_per_group
+                                ),
+                                input_zp,
+                                weight_zp,
+                                input_padding_attr,
+                                stride_attr,
+                                dilation_attr,
+                                acc_type,
+                            ).result
+                        )
+                    op = tosa.ConcatOp(grouped, 3)
 
         if extra_out_h or extra_out_w:
             # Slice off the padded rows/cols that exceed the expected output.
@@ -4057,7 +4309,7 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
             )
             op = slice_op
         # Output transpose
-        if node._layout.find("NCHW") != -1:
+        if layout.find("NCHW") != -1:
             perm_list = [0, 3, 1, 2]
             perms_attr = _create_permutation_attr(perm_list)
             perm_shape = []
@@ -4144,6 +4396,10 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
         block.append(add_op)
         block.append(linalg.YieldOp([add_op.result]))
 
+    if grouped_1d_shape is not None:
+        return tosa.ReshapeOp(
+            op.result, _create_shape_operand(grouped_1d_shape)
+        ).result
     return op
 
 
@@ -4181,7 +4437,12 @@ def iota_op(node: IotaOp, symbol_table):
     step = node.kwargs["step"]
     if not isinstance(count, int):
         count = int(count)
-    return _build_range_tensor(output_shape, dtype, start, step)
+    avoid_parallel = getattr(
+        getattr(node, "_graph", None), "_return_runtime_errors", False
+    )
+    return _build_range_tensor(
+        output_shape, dtype, start, step, avoid_parallel=avoid_parallel
+    )
 
 
 def sigmoid_op(node: SigmoidOp, symbol_table):
@@ -5967,53 +6228,36 @@ def hardswish_op(node: HardswishOp, symbol_table):
     return _gen_arith_binary_op(mul_result.result, sixth_tensor, tosa.MulOp)
 
 
+def _tile(input_tensor, multiples):
+    input_type = ir.RankedTensorType(input_tensor.type)
+    input_shape = list(input_type.shape)
+    element = input_type.element_type
+    rank = max(len(input_shape), len(multiples))
+    multiples = [1] * (rank - len(multiples)) + multiples
+    shape = [1] * (rank - len(input_shape)) + input_shape
+    output_shape = [length * copies for length, copies in zip(shape, multiples)]
+    if 0 in output_shape and all(dim >= 0 for dim in output_shape):
+        return tensor.EmptyOp(output_shape, element)
+    if shape != input_shape:
+        input_tensor = tosa.ReshapeOp(
+            input_tensor, _create_shape_operand(shape)
+        ).result
+    result_type = ir.RankedTensorType.get(output_shape, element)
+    return tosa.TileOp(
+        result_type, input_tensor, _create_shape_operand(multiples)
+    )
+
+
 def repeat_op(node: RepeatOp, symbol_table):
-    """
-    Import the repeat operation.
-    From buddy graph ir's `RepeatOp` operator to MLIR TOSA `tile` operation.
-
-    Note: PyTorch's repeat is equivalent to TOSA's tile operation.
-    torch.repeat(x, (2, 3)) tiles x 2 times along dim 0 and 3 times along dim 1.
-    """
-    input1 = symbol_table.get((str(node.args[0]), 0))
-    repeat_factors = list(node.args[1])
-
-    input_shape = list(ir.RankedTensorType(input1.type).shape)
-    input_dtype = ir.RankedTensorType(input1.type).element_type
-
-    # Handle case where repeat_factors has more dimensions than input
-    # PyTorch's repeat can add dimensions to the front
-    if len(repeat_factors) > len(input_shape):
-        # Prepend 1s to input shape to match repeat_factors length
-        num_new_dims = len(repeat_factors) - len(input_shape)
-        new_shape = [1] * num_new_dims + input_shape
-        new_shape_operand = _create_shape_operand(new_shape)
-        input1 = tosa.ReshapeOp(input1, new_shape_operand).result
-        input_shape = new_shape
-
-    # Compute output shape
-    output_shape = [s * r for s, r in zip(input_shape, repeat_factors)]
-    result_type = ir.RankedTensorType.get(output_shape, input_dtype)
-    multiples_shape = _create_shape_operand(repeat_factors)
-    return tosa.TileOp(result_type, input1, multiples_shape)
+    """Lower ATen repeat to a tile with optional leading dimensions."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    return _tile(source, list(node.args[1]))
 
 
 def tile_op(node: TileOp, symbol_table):
-    """
-    Import the tile operation.
-    From buddy graph ir's `TileOp` operator to MLIR TOSA `tile` operation.
-    """
-    input1 = symbol_table.get((str(node.args[0]), 0))
-    multiples = list(node.args[1])
-
-    input_shape = list(ir.RankedTensorType(input1.type).shape)
-    input_dtype = ir.RankedTensorType(input1.type).element_type
-
-    # Compute output shape
-    output_shape = [s * m for s, m in zip(input_shape, multiples)]
-    result_type = ir.RankedTensorType.get(output_shape, input_dtype)
-    multiples_shape = _create_shape_operand(multiples)
-    return tosa.TileOp(result_type, input1, multiples_shape)
+    """Lower ATen tile, padding the shorter rank or multiples with ones."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    return _tile(source, list(node.args[1]))
 
 
 def stack_op(node: StackOp, symbol_table):
@@ -6026,10 +6270,7 @@ def stack_op(node: StackOp, symbol_table):
     dim = node.args[1] if len(node.args) > 1 else 0
 
     # Get input tensors
-    input_list = []
-    for t in tensors:
-        tensor = symbol_table.get((str(t), 0), t)
-        input_list.append(tensor)
+    input_list = [symbol_table.get((str(t), 0), t) for t in tensors]
 
     if not input_list:
         raise ValueError("stack requires at least one tensor")
@@ -6043,50 +6284,74 @@ def stack_op(node: StackOp, symbol_table):
         dim = ndim + dim
 
     # Unsqueeze each tensor at the specified dimension
-    unsqueezed_list = []
     new_shape = first_shape[:dim] + [1] + first_shape[dim:]
-    for tensor in input_list:
-        unsqueeze_type = ir.RankedTensorType.get(new_shape, input_dtype)
-        unsqueezed = tosa.ReshapeOp(tensor, _create_shape_operand(new_shape))
-        unsqueezed_list.append(unsqueezed.result)
-
-    # Concat along the new dimension
     output_shape = new_shape[:dim] + [len(input_list)] + new_shape[dim + 1 :]
-    result_type = ir.RankedTensorType.get(output_shape, input_dtype)
+    if 0 in output_shape and all(d >= 0 for d in output_shape):
+        return tensor.EmptyOp(output_shape, input_dtype)
+    unsqueezed_list = [
+        _reshape_or_extract_for_complex(t, new_shape) for t in input_list
+    ]
+    if isinstance(input_dtype, ir.ComplexType):
+        acc = tensor.EmptyOp(output_shape, input_dtype).result
+        strides = [1] * len(output_shape)
+        for idx, item in enumerate(unsqueezed_list):
+            offsets = [0] * len(output_shape)
+            offsets[dim] = idx
+            acc = tensor.InsertSliceOp(
+                item, acc, [], [], [], offsets, new_shape, strides
+            ).result
+        return acc
 
-    return tosa.ConcatOp(result_type, unsqueezed_list, dim)
+    return tosa.ConcatOp(unsqueezed_list, dim)
 
 
 def lerp_op(node: LerpOp, symbol_table):
-    """
-    Import the linear interpolation operation.
-    From buddy graph ir's `LerpOp` operator to MLIR TOSA operations.
-    lerp(start, end, weight) = start + weight * (end - start)
-    """
-    start = symbol_table.get((str(node.args[0]), 0), node.args[0])
-    end = symbol_table.get((str(node.args[1]), 0), node.args[1])
-    weight = symbol_table.get((str(node.args[2]), 0), node.args[2])
+    """Lower lerp with broadcasting and ATen's stable interpolation formula."""
+    is_runtime_jit = getattr(
+        getattr(node, "_graph", None), "_return_runtime_errors", False
+    )
+    out_shape = list(node.tensor_meta["shape"])
+    out_dtype = mlir_element_type_get(node.tensor_meta["dtype"])
+    if not is_runtime_jit and str(out_dtype) == "f32" and 0 not in out_shape:
+        start = symbol_table.get((str(node.args[0]), 0), node.args[0])
+        end = symbol_table.get((str(node.args[1]), 0), node.args[1])
+        weight = symbol_table.get((str(node.args[2]), 0), node.args[2])
+        if (
+            isinstance(start, ir.Value)
+            and isinstance(end, ir.Value)
+            and list(ir.RankedTensorType(start.type).shape) == out_shape
+            and list(ir.RankedTensorType(end.type).shape) == out_shape
+        ):
+            result_type = ir.RankedTensorType.get(out_shape, out_dtype)
+            diff = tosa.SubOp(result_type, end, start)
+            if isinstance(weight, (int, float)):
+                weight_attr = ir.DenseElementsAttr.get_splat(
+                    result_type, ir.FloatAttr.get(out_dtype, float(weight))
+                )
+                weight_tensor = tosa.ConstOp(weight_attr).result
+                scaled = _gen_arith_binary_op(
+                    weight_tensor, diff.result, tosa.MulOp
+                )
+            else:
+                scaled = _gen_arith_binary_op(weight, diff.result, tosa.MulOp)
+            return tosa.AddOp(result_type, start, scaled.result)
 
-    start, end = _normalize_binary_operator_args(start, end)
-    input_shape = list(ir.RankedTensorType(start.type).shape)
-    input_dtype = ir.RankedTensorType(start.type).element_type
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
+    def compute(acc_type, start, end, weight):
+        half = arith.ConstantOp(
+            acc_type, ir.FloatAttr.get(acc_type, 0.5)
+        ).result
+        one = arith.ConstantOp(acc_type, ir.FloatAttr.get(acc_type, 1.0)).result
+        small_weight = arith.CmpFOp(
+            arith.CmpFPredicate.OLT, math.AbsFOp(weight).result, half
+        ).result
+        # Select the closer endpoint before performing the multiply/add.
+        offset = arith.SubFOp(weight, one).result
+        coefficient = arith.SelectOp(small_weight, weight, offset).result
+        base = arith.SelectOp(small_weight, start, end).result
+        difference = arith.SubFOp(end, start).result
+        return math.FmaOp(coefficient, difference, base).result
 
-    # end - start
-    diff = tosa.SubOp(result_type, end, start)
-
-    # weight * (end - start)
-    if isinstance(weight, (int, float)):
-        weight_attr = ir.DenseElementsAttr.get_splat(
-            result_type, ir.FloatAttr.get(input_dtype, float(weight))
-        )
-        weight_tensor = tosa.ConstOp(weight_attr).result
-        scaled = _gen_arith_binary_op(weight_tensor, diff.result, tosa.MulOp)
-    else:
-        scaled = _gen_arith_binary_op(weight, diff.result, tosa.MulOp)
-
-    # start + weight * (end - start)
-    return tosa.AddOp(result_type, start, scaled.result)
+    return _lower_float_ternary(node, symbol_table, compute)
 
 
 def clamp_tensor_op(node: ClampTensorOp, symbol_table):
@@ -6186,28 +6451,74 @@ def lt_scalar_op(node: LtScalarOp, symbol_table):
 
 
 def arange_start_step_op(node: ArangeStartStepOp, symbol_table):
-    """
-    Import the arange operation with start, end, and step.
-    From buddy graph ir's `ArangeStartStepOp` operator to MLIR TOSA operations.
-    aten.arange.start_step(start, end, step) -> Tensor
-    Creates a 1D tensor with values from start to end with the given step.
-    """
-    start = node.args[0] if len(node.args) > 0 else 0
-    end = node.args[1] if len(node.args) > 1 else start
-    step = node.args[2] if len(node.args) > 2 else 1
+    """Generate a half-open ATen range using the output's inferred dtype."""
+    return _lower_index_sequence(node)
 
-    # Get output dtype from tensor_meta
-    output_shape = list(node.tensor_meta["shape"])
-    output_dtype_str = str(node.tensor_meta["dtype"])
 
-    if "int64" in output_dtype_str:
-        output_dtype = TensorDType.Int64
-    elif "int32" in output_dtype_str:
-        output_dtype = TensorDType.Int32
-    else:
-        output_dtype = TensorDType.Float32
+def range_op(node: RangeOp, symbol_table):
+    """Generate the inclusive ATen range with the extent inferred by ATen."""
+    return _lower_index_sequence(node)
 
-    return _build_range_tensor(output_shape, output_dtype, start, step)
+
+def _lower_index_sequence(node):
+    start = node.args[0]
+    step = node.args[2] if len(node.args) > 2 else node.kwargs.get("step", 1)
+    dtype = node.tensor_meta["dtype"]
+    shape = list(node.tensor_meta["shape"])
+    if len(shape) != 1 or shape[0] < 0:
+        raise NotImplementedError("range requires a static vector result")
+    element_type = mlir_element_type_get(dtype)
+    avoid_parallel = getattr(
+        getattr(node, "_graph", None), "_return_runtime_errors", False
+    )
+    if isinstance(element_type, ir.IntegerType) and element_type.width != 1:
+        return _build_range_tensor(
+            shape, dtype, int(start), int(step), avoid_parallel=avoid_parallel
+        )
+    if dtype not in (
+        TensorDType.Float16,
+        TensorDType.BFloat16,
+        TensorDType.Float32,
+        TensorDType.Float64,
+    ):
+        raise NotImplementedError(f"range does not support {dtype}")
+    if shape[0] == 0:
+        return tensor.EmptyOp(shape, element_type).result
+
+    i64_type = ir.IntegerType.get_signless(64)
+    acc_type = (
+        ir.F32Type.get()
+        if dtype in (TensorDType.Float16, TensorDType.BFloat16)
+        else ir.F64Type.get()
+    )
+    initial = arith.ConstantOp(
+        acc_type, ir.FloatAttr.get(acc_type, float(start))
+    ).result
+    stride = arith.ConstantOp(
+        acc_type, ir.FloatAttr.get(acc_type, float(step))
+    ).result
+    result_type = ir.RankedTensorType.get(shape, element_type)
+    init = tensor.EmptyOp(shape, element_type).result
+    op = linalg.GenericOp(
+        [result_type],
+        [],
+        [init],
+        ir.ArrayAttr.get([ir.AffineMapAttr.get(ir.AffineMap.get_identity(1))]),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")]
+        ),
+    )
+    block = op.regions[0].blocks.append(element_type)
+    with ir.InsertionPoint(block):
+        index = linalg.IndexOp(0).result
+        integral = arith.IndexCastOp(i64_type, index).result
+        position = arith.SIToFPOp(acc_type, integral).result
+        offset = arith.MulFOp(position, stride).result
+        value = arith.AddFOp(initial, offset).result
+        if element_type != acc_type:
+            value = arith.TruncFOp(element_type, value).result
+        linalg.YieldOp([value])
+    return op.result
 
 
 def argmin_op(node: ArgMinOp, symbol_table):
@@ -6358,12 +6669,9 @@ def squeeze_op(node: SqueezeOp, symbol_table):
     """
     input1 = symbol_table.get((str(node.args[0]), 0))
     input_shape = list(ir.RankedTensorType(input1.type).shape)
-    input_dtype = ir.RankedTensorType(input1.type).element_type
 
     # Remove all dimensions of size 1
     output_shape = [s for s in input_shape if s != 1]
-    if not output_shape:
-        output_shape = [1]  # Keep at least 1 dimension
 
     return _reshape_or_extract_for_complex(input1, output_shape)
 
@@ -6589,10 +6897,10 @@ def div_scalar_op(node: DivScalarOp, symbol_table):
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     dtype = node.tensor_meta["dtype"]
     input_dtype = mlir_element_type_get(dtype)
+    if 0 in input_shape and all(size >= 0 for size in input_shape):
+        return tensor.EmptyOp(input_shape, input_dtype).result
     if input1.type.element_type != input_dtype:
-        input1 = tosa.CastOp(
-            ir.RankedTensorType.get(input_shape, input_dtype), input1
-        ).result
+        input1 = _cast_binary_operand(input1, input_dtype)
 
     # Create reciprocal of scalar
     reciprocal_value = 1.0 / float(scalar)
@@ -6627,10 +6935,10 @@ def div_scalar_mode_op(node: DivScalarModeOp, symbol_table):
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     dtype = node.tensor_meta["dtype"]
     input_dtype = mlir_element_type_get(dtype)
+    if 0 in input_shape and all(size >= 0 for size in input_shape):
+        return tensor.EmptyOp(input_shape, input_dtype).result
     if input1.type.element_type != input_dtype:
-        input1 = tosa.CastOp(
-            ir.RankedTensorType.get(input_shape, input_dtype), input1
-        ).result
+        input1 = _cast_binary_operand(input1, input_dtype)
 
     # Create reciprocal of scalar
     reciprocal_value = 1.0 / float(scalar)
@@ -9915,7 +10223,18 @@ def _ndtri_approx(
     upper = _mul(_const(-1.0), _div(num_h, den_h))
 
     low_or_central = tosa.SelectOp(result_type, is_low, lower, central).result
-    return tosa.SelectOp(result_type, is_high, upper, low_or_central).result
+    approximation = tosa.SelectOp(
+        result_type, is_high, upper, low_or_central
+    ).result
+    zero = _const(0.0)
+    at_zero = tosa.EqualOp(input_tensor, zero).result
+    at_one = tosa.EqualOp(input_tensor, one).result
+    at_endpoint = tosa.SelectOp(
+        result_type, at_one, _const(float("inf")), approximation
+    ).result
+    return tosa.SelectOp(
+        result_type, at_zero, _const(float("-inf")), at_endpoint
+    ).result
 
 
 def special_ndtri_op(node: SpecialNdtriOp, symbol_table):
@@ -9930,10 +10249,21 @@ def special_ndtri_op(node: SpecialNdtriOp, symbol_table):
     input_type = ir.RankedTensorType(input_tensor.type)
     input_shape = list(input_type.shape)
     input_dtype = input_type.element_type
-    if str(input_dtype).find("f") == -1:
+    if not _is_float_type(input_dtype):
         raise NotImplementedError("special_ndtri requires floating-point input")
+    if 0 in input_shape and all(d >= 0 for d in input_shape):
+        return tensor.EmptyOp(input_shape, input_dtype).result
     result_type = ir.RankedTensorType.get(input_shape, input_dtype)
-    return _ndtri_approx(input_tensor, result_type, input_dtype, input_shape)
+    # The central polynomial subtracts nearly equal terms near the tail.
+    # Evaluate both rational polynomials in f64 and round the result once.
+    work_dtype = ir.F64Type.get()
+    work_type = ir.RankedTensorType.get(input_shape, work_dtype)
+    if input_dtype != work_dtype:
+        input_tensor = tosa.CastOp(work_type, input_tensor).result
+    result = _ndtri_approx(input_tensor, work_type, work_dtype, input_shape)
+    if input_dtype != work_dtype:
+        result = tosa.CastOp(result_type, result).result
+    return result
 
 
 def special_spherical_bessel_j0_op(
@@ -9971,554 +10301,6 @@ def special_spherical_bessel_j0_op(
     shift = _create_mul_shift_operand()
     sin_over_x = tosa.MulOp(result_type, sin_x, recip_x, shift).result
     return tosa.SelectOp(result_type, is_zero, one, sin_over_x).result
-
-
-def _special_shifted_chebyshev_common(node, symbol_table):
-    x = symbol_table.get((str(node.args[0]), 0))
-    n = symbol_table.get((str(node.args[1]), 0))
-
-    x_type = ir.RankedTensorType(x.type)
-    x_shape = list(x_type.shape)
-    x_dtype = x_type.element_type
-    if not _is_float_type(x_dtype):
-        raise NotImplementedError(
-            "special_shifted_chebyshev_polynomial_* requires floating-point x"
-        )
-
-    n_type = ir.RankedTensorType(n.type)
-    if n_type.element_type != x_dtype:
-        n = tosa.CastOp(
-            ir.RankedTensorType.get(list(n_type.shape), x_dtype), n
-        ).result
-
-    result_type = ir.RankedTensorType.get(x_shape, x_dtype)
-    shift = _create_mul_shift_operand()
-
-    def _splat(value: float) -> ir.Value:
-        return tosa.ConstOp(
-            ir.DenseElementsAttr.get_splat(
-                result_type, _get_scalar_attr(x_dtype, value)
-            )
-        ).result
-
-    one = _splat(1.0)
-    two = _splat(2.0)
-    neg_one = _splat(-1.0)
-    half = _splat(0.5)
-    pi = _splat(3.141592653589793)
-
-    z = tosa.SubOp(
-        result_type, tosa.MulOp(result_type, x, two, shift).result, one
-    ).result
-    theta = math.AcosOp(z).result
-
-    n_plus_one = tosa.AddOp(result_type, n, one).result
-    two_n_plus_one = tosa.AddOp(
-        result_type, tosa.MulOp(result_type, n, two, shift).result, one
-    ).result
-    parity = math.CosOp(tosa.MulOp(result_type, n, pi, shift).result).result
-
-    eq_one = tosa.EqualOp(z, one).result
-    eq_neg_one = tosa.EqualOp(z, neg_one).result
-
-    return {
-        "n": n,
-        "theta": theta,
-        "half": half,
-        "one": one,
-        "n_plus_one": n_plus_one,
-        "two_n_plus_one": two_n_plus_one,
-        "parity": parity,
-        "eq_one": eq_one,
-        "eq_neg_one": eq_neg_one,
-        "result_type": result_type,
-        "shift": shift,
-    }
-
-
-def special_shifted_chebyshev_polynomial_t_op(
-    node: SpecialShiftedChebyshevPolynomialTOp, symbol_table
-):
-    """
-    Import the special_shifted_chebyshev_polynomial_t operation.
-    aten.special_shifted_chebyshev_polynomial_t(x, n) -> Tensor
-    """
-    common = _special_shifted_chebyshev_common(node, symbol_table)
-    n_theta = tosa.MulOp(
-        common["result_type"], common["n"], common["theta"], common["shift"]
-    ).result
-    return math.CosOp(n_theta).result
-
-
-def special_shifted_chebyshev_polynomial_u_op(
-    node: SpecialShiftedChebyshevPolynomialUOp, symbol_table
-):
-    """
-    Import the special_shifted_chebyshev_polynomial_u operation.
-    aten.special_shifted_chebyshev_polynomial_u(x, n) -> Tensor
-    """
-    common = _special_shifted_chebyshev_common(node, symbol_table)
-    result_type = common["result_type"]
-    shift = common["shift"]
-
-    num = math.SinOp(
-        tosa.MulOp(
-            result_type, common["n_plus_one"], common["theta"], shift
-        ).result
-    ).result
-    den = math.SinOp(common["theta"]).result
-    general = tosa.MulOp(
-        result_type, num, tosa.ReciprocalOp(result_type, den).result, shift
-    ).result
-
-    at_pos_one = common["n_plus_one"]
-    at_neg_one = tosa.MulOp(
-        result_type, common["parity"], common["n_plus_one"], shift
-    ).result
-
-    out = tosa.SelectOp(
-        result_type, common["eq_neg_one"], at_neg_one, general
-    ).result
-    return tosa.SelectOp(result_type, common["eq_one"], at_pos_one, out).result
-
-
-def special_shifted_chebyshev_polynomial_v_op(
-    node: SpecialShiftedChebyshevPolynomialVOp, symbol_table
-):
-    """
-    Import the special_shifted_chebyshev_polynomial_v operation.
-    aten.special_shifted_chebyshev_polynomial_v(x, n) -> Tensor
-    """
-    common = _special_shifted_chebyshev_common(node, symbol_table)
-    result_type = common["result_type"]
-    shift = common["shift"]
-
-    n_plus_half = tosa.AddOp(result_type, common["n"], common["half"]).result
-    half_theta = tosa.MulOp(
-        result_type, common["theta"], common["half"], shift
-    ).result
-
-    num = math.CosOp(
-        tosa.MulOp(result_type, n_plus_half, common["theta"], shift).result
-    ).result
-    den = math.CosOp(half_theta).result
-    general = tosa.MulOp(
-        result_type, num, tosa.ReciprocalOp(result_type, den).result, shift
-    ).result
-
-    at_neg_one = tosa.MulOp(
-        result_type, common["parity"], common["two_n_plus_one"], shift
-    ).result
-
-    out = tosa.SelectOp(
-        result_type, common["eq_neg_one"], at_neg_one, general
-    ).result
-    return tosa.SelectOp(
-        result_type, common["eq_one"], common["one"], out
-    ).result
-
-
-def special_shifted_chebyshev_polynomial_w_op(
-    node: SpecialShiftedChebyshevPolynomialWOp, symbol_table
-):
-    """
-    Import the special_shifted_chebyshev_polynomial_w operation.
-    aten.special_shifted_chebyshev_polynomial_w(x, n) -> Tensor
-    """
-    common = _special_shifted_chebyshev_common(node, symbol_table)
-    result_type = common["result_type"]
-    shift = common["shift"]
-
-    n_plus_half = tosa.AddOp(result_type, common["n"], common["half"]).result
-    half_theta = tosa.MulOp(
-        result_type, common["theta"], common["half"], shift
-    ).result
-
-    num = math.SinOp(
-        tosa.MulOp(result_type, n_plus_half, common["theta"], shift).result
-    ).result
-    den = math.SinOp(half_theta).result
-    general = tosa.MulOp(
-        result_type, num, tosa.ReciprocalOp(result_type, den).result, shift
-    ).result
-
-    return tosa.SelectOp(
-        result_type, common["eq_one"], common["two_n_plus_one"], general
-    ).result
-
-
-def _special_polynomial_inputs(node, symbol_table, op_name: str):
-    x = symbol_table.get((str(node.args[0]), 0))
-    n = symbol_table.get((str(node.args[1]), 0))
-
-    x_type = ir.RankedTensorType(x.type)
-    x_shape = list(x_type.shape)
-    x_dtype = x_type.element_type
-    if not _is_float_type(x_dtype):
-        raise NotImplementedError(f"{op_name} requires floating-point x")
-
-    n_type = ir.RankedTensorType(n.type)
-    if n_type.element_type != x_dtype:
-        n = tosa.CastOp(
-            ir.RankedTensorType.get(list(n_type.shape), x_dtype), n
-        ).result
-
-    result_type = ir.RankedTensorType.get(x_shape, x_dtype)
-
-    def _const(value: float) -> ir.Value:
-        return tosa.ConstOp(
-            ir.DenseElementsAttr.get_splat(
-                result_type, _get_scalar_attr(x_dtype, value)
-            )
-        ).result
-
-    return x, n, result_type, x_dtype, _const
-
-
-def _special_select_integer_poly(
-    n, result_type, _const, p0, p1, next_fn, max_degree=16
-):
-    out = p1
-    out = tosa.SelectOp(
-        result_type, tosa.EqualOp(n, _const(0.0)).result, p0, out
-    ).result
-    out = tosa.SelectOp(
-        result_type, tosa.EqualOp(n, _const(1.0)).result, p1, out
-    ).result
-
-    prev = p0
-    cur = p1
-    for k in range(1, max_degree):
-        nxt = next_fn(k, prev, cur)
-        out = tosa.SelectOp(
-            result_type, tosa.EqualOp(n, _const(float(k + 1))).result, nxt, out
-        ).result
-        prev, cur = cur, nxt
-    return out
-
-
-def special_chebyshev_polynomial_t_op(
-    node: SpecialChebyshevPolynomialTOp, symbol_table
-):
-    x, n, result_type, _, _const = _special_polynomial_inputs(
-        node, symbol_table, "special_chebyshev_polynomial_t"
-    )
-    two_x = _gen_arith_binary_op(_const(2.0), x, tosa.MulOp).result
-
-    def _next(_k, prev, cur):
-        return _gen_arith_binary_op(
-            _gen_arith_binary_op(two_x, cur, tosa.MulOp).result,
-            prev,
-            tosa.SubOp,
-        ).result
-
-    return _special_select_integer_poly(
-        n, result_type, _const, _const(1.0), x, _next
-    )
-
-
-def special_chebyshev_polynomial_u_op(
-    node: SpecialChebyshevPolynomialUOp, symbol_table
-):
-    x, n, result_type, _, _const = _special_polynomial_inputs(
-        node, symbol_table, "special_chebyshev_polynomial_u"
-    )
-    two_x = _gen_arith_binary_op(_const(2.0), x, tosa.MulOp).result
-    p1 = two_x
-
-    def _next(_k, prev, cur):
-        return _gen_arith_binary_op(
-            _gen_arith_binary_op(two_x, cur, tosa.MulOp).result,
-            prev,
-            tosa.SubOp,
-        ).result
-
-    return _special_select_integer_poly(
-        n, result_type, _const, _const(1.0), p1, _next
-    )
-
-
-def special_chebyshev_polynomial_v_op(
-    node: SpecialChebyshevPolynomialVOp, symbol_table
-):
-    x, n, result_type, _, _const = _special_polynomial_inputs(
-        node, symbol_table, "special_chebyshev_polynomial_v"
-    )
-    two_x = _gen_arith_binary_op(_const(2.0), x, tosa.MulOp).result
-    p1 = _gen_arith_binary_op(two_x, _const(1.0), tosa.SubOp).result
-
-    def _next(_k, prev, cur):
-        return _gen_arith_binary_op(
-            _gen_arith_binary_op(two_x, cur, tosa.MulOp).result,
-            prev,
-            tosa.SubOp,
-        ).result
-
-    return _special_select_integer_poly(
-        n, result_type, _const, _const(1.0), p1, _next
-    )
-
-
-def special_chebyshev_polynomial_w_op(
-    node: SpecialChebyshevPolynomialWOp, symbol_table
-):
-    x, n, result_type, _, _const = _special_polynomial_inputs(
-        node, symbol_table, "special_chebyshev_polynomial_w"
-    )
-    two_x = _gen_arith_binary_op(_const(2.0), x, tosa.MulOp).result
-    p1 = _gen_arith_binary_op(two_x, _const(1.0), tosa.AddOp).result
-
-    def _next(_k, prev, cur):
-        return _gen_arith_binary_op(
-            _gen_arith_binary_op(two_x, cur, tosa.MulOp).result,
-            prev,
-            tosa.SubOp,
-        ).result
-
-    return _special_select_integer_poly(
-        n, result_type, _const, _const(1.0), p1, _next
-    )
-
-
-def special_hermite_polynomial_h_op(
-    node: SpecialHermitePolynomialHOp, symbol_table
-):
-    x, n, result_type, _, _const = _special_polynomial_inputs(
-        node, symbol_table, "special_hermite_polynomial_h"
-    )
-    two_x = _gen_arith_binary_op(_const(2.0), x, tosa.MulOp).result
-
-    def _next(k, prev, cur):
-        term1 = _gen_arith_binary_op(two_x, cur, tosa.MulOp).result
-        term2 = _gen_arith_binary_op(
-            _const(float(2 * k)), prev, tosa.MulOp
-        ).result
-        return _gen_arith_binary_op(term1, term2, tosa.SubOp).result
-
-    return _special_select_integer_poly(
-        n, result_type, _const, _const(1.0), two_x, _next
-    )
-
-
-def special_hermite_polynomial_he_op(
-    node: SpecialHermitePolynomialHeOp, symbol_table
-):
-    x, n, result_type, _, _const = _special_polynomial_inputs(
-        node, symbol_table, "special_hermite_polynomial_he"
-    )
-
-    def _next(k, prev, cur):
-        term1 = _gen_arith_binary_op(x, cur, tosa.MulOp).result
-        term2 = _gen_arith_binary_op(_const(float(k)), prev, tosa.MulOp).result
-        return _gen_arith_binary_op(term1, term2, tosa.SubOp).result
-
-    return _special_select_integer_poly(
-        n, result_type, _const, _const(1.0), x, _next
-    )
-
-
-def special_laguerre_polynomial_l_op(
-    node: SpecialLaguerrePolynomialLOp, symbol_table
-):
-    x, n, result_type, _, _const = _special_polynomial_inputs(
-        node, symbol_table, "special_laguerre_polynomial_l"
-    )
-    p1 = _gen_arith_binary_op(_const(1.0), x, tosa.SubOp).result
-
-    def _next(k, prev, cur):
-        term_coeff = _const(float(2 * k + 1))
-        term1 = _gen_arith_binary_op(
-            _gen_arith_binary_op(term_coeff, x, tosa.SubOp).result,
-            cur,
-            tosa.MulOp,
-        ).result
-        term2 = _gen_arith_binary_op(_const(float(k)), prev, tosa.MulOp).result
-        numer = _gen_arith_binary_op(term1, term2, tosa.SubOp).result
-        return _gen_arith_binary_op(
-            numer, _const(1.0 / float(k + 1)), tosa.MulOp
-        ).result
-
-    return _special_select_integer_poly(
-        n, result_type, _const, _const(1.0), p1, _next
-    )
-
-
-def _special_unary_float_input(node, symbol_table, op_name: str):
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    input_type = ir.RankedTensorType(input_tensor.type)
-    input_shape = list(input_type.shape)
-    input_dtype = input_type.element_type
-    if not _is_float_type(input_dtype):
-        raise NotImplementedError(f"{op_name} requires floating-point input")
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
-
-    def _const(value: float) -> ir.Value:
-        return tosa.ConstOp(
-            ir.DenseElementsAttr.get_splat(
-                result_type, _get_scalar_attr(input_dtype, value)
-            )
-        ).result
-
-    return input_tensor, result_type, input_dtype, _const
-
-
-def special_bessel_j0_op(node: SpecialBesselJ0Op, symbol_table):
-    x, result_type, input_dtype, _const = _special_unary_float_input(
-        node, symbol_table, "special_bessel_j0"
-    )
-    t = _gen_arith_binary_op(
-        _gen_arith_binary_op(x, x, tosa.MulOp).result,
-        _const(0.25),
-        tosa.MulOp,
-    ).result
-    return _special_horner(
-        result_type,
-        input_dtype,
-        t,
-        [
-            1.0,
-            -1.0,
-            0.25,
-            -1.0 / 36.0,
-            1.0 / 576.0,
-            -1.0 / 14400.0,
-            1.0 / 518400.0,
-        ],
-    )
-
-
-def special_bessel_j1_op(node: SpecialBesselJ1Op, symbol_table):
-    x, result_type, input_dtype, _const = _special_unary_float_input(
-        node, symbol_table, "special_bessel_j1"
-    )
-    t = _gen_arith_binary_op(
-        _gen_arith_binary_op(x, x, tosa.MulOp).result,
-        _const(0.25),
-        tosa.MulOp,
-    ).result
-    poly = _special_horner(
-        result_type,
-        input_dtype,
-        t,
-        [
-            1.0,
-            -0.5,
-            1.0 / 12.0,
-            -1.0 / 144.0,
-            1.0 / 2880.0,
-            -1.0 / 86400.0,
-            1.0 / 3628800.0,
-        ],
-    )
-    return _gen_arith_binary_op(
-        _gen_arith_binary_op(x, _const(0.5), tosa.MulOp).result,
-        poly,
-        tosa.MulOp,
-    ).result
-
-
-def special_bessel_y0_op(node: SpecialBesselY0Op, symbol_table):
-    x, result_type, _, _const = _special_unary_float_input(
-        node, symbol_table, "special_bessel_y0"
-    )
-    x_safe = _gen_arith_binary_op(x, _const(1.0e-6), tosa.MaximumOp).result
-    inv_x = tosa.ReciprocalOp(result_type, x_safe).result
-    inv_x2 = _gen_arith_binary_op(inv_x, inv_x, tosa.MulOp).result
-    inv_x3 = _gen_arith_binary_op(inv_x2, inv_x, tosa.MulOp).result
-
-    amp = _gen_arith_binary_op(
-        tosa.RsqrtOp(result_type, x_safe).result,
-        _const(0.7978845608028654),
-        tosa.MulOp,
-    ).result
-    chi = _gen_arith_binary_op(
-        x_safe, _const(0.7853981633974483), tosa.SubOp
-    ).result
-    sin_chi = math.SinOp(chi).result
-    cos_chi = math.CosOp(chi).result
-
-    p = _gen_arith_binary_op(
-        _const(1.0),
-        _gen_arith_binary_op(_const(9.0 / 128.0), inv_x2, tosa.MulOp).result,
-        tosa.SubOp,
-    ).result
-    q = _gen_arith_binary_op(
-        _gen_arith_binary_op(_const(1.0 / 8.0), inv_x, tosa.MulOp).result,
-        _gen_arith_binary_op(_const(75.0 / 1024.0), inv_x3, tosa.MulOp).result,
-        tosa.SubOp,
-    ).result
-
-    core = _gen_arith_binary_op(
-        _gen_arith_binary_op(sin_chi, p, tosa.MulOp).result,
-        _gen_arith_binary_op(cos_chi, q, tosa.MulOp).result,
-        tosa.SubOp,
-    ).result
-    return _gen_arith_binary_op(amp, core, tosa.MulOp).result
-
-
-def special_bessel_y1_op(node: SpecialBesselY1Op, symbol_table):
-    x, result_type, _, _const = _special_unary_float_input(
-        node, symbol_table, "special_bessel_y1"
-    )
-    x_safe = _gen_arith_binary_op(x, _const(1.0e-6), tosa.MaximumOp).result
-    inv_x = tosa.ReciprocalOp(result_type, x_safe).result
-    inv_x2 = _gen_arith_binary_op(inv_x, inv_x, tosa.MulOp).result
-    inv_x3 = _gen_arith_binary_op(inv_x2, inv_x, tosa.MulOp).result
-
-    amp = _gen_arith_binary_op(
-        tosa.RsqrtOp(result_type, x_safe).result,
-        _const(0.7978845608028654),
-        tosa.MulOp,
-    ).result
-    chi = _gen_arith_binary_op(
-        x_safe, _const(2.356194490192345), tosa.SubOp
-    ).result
-    sin_chi = math.SinOp(chi).result
-    cos_chi = math.CosOp(chi).result
-
-    p = _gen_arith_binary_op(
-        _const(1.0),
-        _gen_arith_binary_op(_const(15.0 / 128.0), inv_x2, tosa.MulOp).result,
-        tosa.AddOp,
-    ).result
-    q = _gen_arith_binary_op(
-        _gen_arith_binary_op(_const(3.0 / 8.0), inv_x, tosa.MulOp).result,
-        _gen_arith_binary_op(_const(105.0 / 1024.0), inv_x3, tosa.MulOp).result,
-        tosa.SubOp,
-    ).result
-
-    core = _gen_arith_binary_op(
-        _gen_arith_binary_op(sin_chi, p, tosa.MulOp).result,
-        _gen_arith_binary_op(cos_chi, q, tosa.MulOp).result,
-        tosa.AddOp,
-    ).result
-    return _gen_arith_binary_op(amp, core, tosa.MulOp).result
-
-
-def special_airy_ai_op(node: SpecialAiryAiOp, symbol_table):
-    x, result_type, _, _const = _special_unary_float_input(
-        node, symbol_table, "special_airy_ai"
-    )
-    x_safe = _gen_arith_binary_op(x, _const(1.0e-6), tosa.MaximumOp).result
-    sqrt_x = _gen_arith_binary_op(
-        x_safe, tosa.RsqrtOp(result_type, x_safe).result, tosa.MulOp
-    ).result
-    x_3_over_2 = _gen_arith_binary_op(x_safe, sqrt_x, tosa.MulOp).result
-    exp_term = tosa.ExpOp(
-        result_type,
-        _gen_arith_binary_op(_const(-2.0 / 3.0), x_3_over_2, tosa.MulOp).result,
-    ).result
-    pow_term = tosa.ExpOp(
-        result_type,
-        _gen_arith_binary_op(
-            _const(-0.25), tosa.LogOp(result_type, x_safe).result, tosa.MulOp
-        ).result,
-    ).result
-    return _gen_arith_binary_op(
-        _const(0.28209479177387814),
-        _gen_arith_binary_op(exp_term, pow_term, tosa.MulOp).result,
-        tosa.MulOp,
-    ).result
 
 
 def _special_horner(result_type, input_dtype, x, coeffs):
@@ -10750,196 +10532,80 @@ def special_scaled_modified_bessel_k1_op(
     )
 
 
-def special_zeta_op(node: SpecialZetaOp, symbol_table):
-    """
-    Import the special_zeta operation.
-    aten.special_zeta(self, other) -> Tensor
-
-    Uses a finite Hurwitz zeta series with Euler-Maclaurin tail correction.
-    """
-    self_tensor = symbol_table.get((str(node.args[0]), 0))
-    other_tensor = symbol_table.get((str(node.args[1]), 0))
-
-    self_type = ir.RankedTensorType(self_tensor.type)
-    other_type = ir.RankedTensorType(other_tensor.type)
-    input_shape = list(self_type.shape)
-    input_dtype = self_type.element_type
-
-    if not _is_float_type(input_dtype):
-        raise NotImplementedError("special_zeta requires floating-point inputs")
-
-    if other_type.element_type != input_dtype:
-        other_tensor = tosa.CastOp(
-            ir.RankedTensorType.get(list(other_type.shape), input_dtype),
-            other_tensor,
-        ).result
-
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
-
-    def _const(value: float) -> ir.Value:
-        return tosa.ConstOp(
-            ir.DenseElementsAttr.get_splat(
-                result_type, _get_scalar_attr(input_dtype, value)
-            )
-        ).result
-
-    def _add(lhs: ir.Value, rhs: ir.Value) -> ir.Value:
-        return _gen_arith_binary_op(lhs, rhs, tosa.AddOp).result
-
-    def _sub(lhs: ir.Value, rhs: ir.Value) -> ir.Value:
-        return _gen_arith_binary_op(lhs, rhs, tosa.SubOp).result
-
-    def _mul(lhs: ir.Value, rhs: ir.Value) -> ir.Value:
-        return _gen_arith_binary_op(lhs, rhs, tosa.MulOp).result
-
-    zero = _const(0.0)
-    one = _const(1.0)
-    half = _const(0.5)
-    tiny = _const(1.0e-6)
-
-    s = self_tensor
-    a = _gen_arith_binary_op(other_tensor, tiny, tosa.MaximumOp).result
-
-    total = zero
-    n_terms = 24
-    for k in range(n_terms):
-        ak = _add(a, _const(float(k)))
-        log_ak = tosa.LogOp(result_type, ak).result
-        term = tosa.ExpOp(result_type, _sub(zero, _mul(s, log_ak))).result
-        total = _add(total, term)
-
-    an = _add(a, _const(float(n_terms)))
-    log_an = tosa.LogOp(result_type, an).result
-    inv_an = tosa.ReciprocalOp(result_type, an).result
-    inv_an2 = _mul(inv_an, inv_an)
-
-    an_neg_s = tosa.ExpOp(result_type, _sub(zero, _mul(s, log_an))).result
-    an_one_minus_s = tosa.ExpOp(result_type, _mul(_sub(one, s), log_an)).result
-
-    tail0 = _mul(
-        an_one_minus_s, tosa.ReciprocalOp(result_type, _sub(s, one)).result
-    )
-    tail1 = _mul(half, an_neg_s)
-    tail2 = _mul(_mul(s, _const(1.0 / 12.0)), _mul(an_neg_s, inv_an))
-
-    s1 = _add(s, one)
-    s2 = _add(s1, one)
-    tail3 = _mul(
-        _mul(_mul(_mul(s, s1), s2), _const(-1.0 / 720.0)),
-        _mul(_mul(an_neg_s, inv_an), inv_an2),
-    )
-
-    return _add(_add(_add(_add(total, tail0), tail1), tail2), tail3)
-
-
-def special_legendre_polynomial_p_op(
-    node: SpecialLegendrePolynomialPOp, symbol_table
-):
-    """
-    Import the special_legendre_polynomial_p operation.
-    aten.special_legendre_polynomial_p(x, n) -> Tensor
-
-    Implements integer-degree recurrence:
-      P0(x)=1, P1(x)=x,
-      P_{k+1}(x)=((2k+1)xP_k(x)-kP_{k-1}(x))/(k+1)
-    """
-    x = symbol_table.get((str(node.args[0]), 0))
-    n = symbol_table.get((str(node.args[1]), 0))
-
-    x_type = ir.RankedTensorType(x.type)
-    x_shape = list(x_type.shape)
-    x_dtype = x_type.element_type
-    if not _is_float_type(x_dtype):
-        raise NotImplementedError(
-            "special_legendre_polynomial_p requires floating-point x"
-        )
-
-    n_type = ir.RankedTensorType(n.type)
-    if n_type.element_type != x_dtype:
-        n = tosa.CastOp(
-            ir.RankedTensorType.get(list(n_type.shape), x_dtype), n
-        ).result
-
-    result_type = ir.RankedTensorType.get(x_shape, x_dtype)
-
-    def _const(value: float) -> ir.Value:
-        return tosa.ConstOp(
-            ir.DenseElementsAttr.get_splat(
-                result_type, _get_scalar_attr(x_dtype, value)
-            )
-        ).result
-
-    one = _const(1.0)
-    p0 = one
-    p1 = x
-
-    out = p1
-    out = tosa.SelectOp(
-        result_type, tosa.EqualOp(n, _const(0.0)).result, p0, out
-    ).result
-    out = tosa.SelectOp(
-        result_type, tosa.EqualOp(n, _const(1.0)).result, p1, out
-    ).result
-
-    for k in range(1, 16):
-        alpha = _const(float(2 * k + 1) / float(k + 1))
-        beta = _const(float(k) / float(k + 1))
-        xpk = _gen_arith_binary_op(x, p1, tosa.MulOp).result
-        t1 = _gen_arith_binary_op(alpha, xpk, tosa.MulOp).result
-        t2 = _gen_arith_binary_op(beta, p0, tosa.MulOp).result
-        pk1 = _gen_arith_binary_op(t1, t2, tosa.SubOp).result
-        out = tosa.SelectOp(
-            result_type,
-            tosa.EqualOp(n, _const(float(k + 1))).result,
-            pk1,
-            out,
-        ).result
-        p0, p1 = p1, pk1
-
-    return out
-
-
 def erfinv_op(node: ErfinvOp, symbol_table):
-    """
-    Import the erfinv operation.
-    From buddy graph ir's `ErfinvOp` operator to MLIR operations.
-    aten.erfinv(input) -> Tensor
-
-    Uses erfinv(x) = ndtri((x + 1) / 2) / sqrt(2).
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    input_type = ir.RankedTensorType(input_tensor.type)
-    input_shape = list(input_type.shape)
-    input_dtype = input_type.element_type
-    if str(input_dtype).find("f") == -1:
+    """Lower the ATen CPU rational approximation and its two refinements."""
+    input_tensor = symbol_table[(str(node.args[0]), 0)]
+    output_type = ir.RankedTensorType(input_tensor.type)
+    shape = list(output_type.shape)
+    dtype = output_type.element_type
+    if not _is_float_type(dtype):
         raise NotImplementedError("erfinv requires floating-point input")
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
-    shift = _create_mul_shift_operand()
+    if 0 in shape and all(d >= 0 for d in shape):
+        return tensor.EmptyOp(shape, dtype).result
+    work_type = output_type
+    if isinstance(dtype, (ir.F16Type, ir.BF16Type)):
+        dtype = ir.F32Type.get()
+        work_type = ir.RankedTensorType.get(shape, dtype)
+        input_tensor = tosa.CastOp(work_type, input_tensor).result
 
-    one = tosa.ConstOp(
-        ir.DenseElementsAttr.get_splat(
-            result_type, _get_scalar_attr(input_dtype, 1.0)
-        )
-    ).result
-    half = tosa.ConstOp(
-        ir.DenseElementsAttr.get_splat(
-            result_type, _get_scalar_attr(input_dtype, 0.5)
-        )
-    ).result
-    inv_sqrt2 = tosa.ConstOp(
-        ir.DenseElementsAttr.get_splat(
-            result_type, _get_scalar_attr(input_dtype, 0.7071067811865476)
-        )
+    def constant(value):
+        attr = _get_scalar_attr(dtype, value)
+        return tosa.ConstOp(
+            ir.DenseElementsAttr.get_splat(work_type, attr)
+        ).result
+
+    def poly(value, coefficients):
+        result = constant(coefficients[0])
+        for coefficient in coefficients[1:]:
+            product = arith.MulFOp(result, value).result
+            result = arith.AddFOp(product, constant(coefficient)).result
+        return result
+
+    # These coefficients and the correction count follow calc_erfinv in
+    # PyTorch's aten/src/ATen/native/Math.h at v2.15.0.
+    one = constant(1.0)
+    magnitude = math.AbsFOp(input_tensor).result
+    square = arith.MulFOp(input_tensor, input_tensor).result
+    center_num = poly(
+        square, (-0.140543331, 0.914624893, -1.645349621, 0.886226899)
+    )
+    center_den = poly(
+        square, (0.012229801, -0.329097515, 1.442710462, -2.118377725, 1.0)
+    )
+    center = arith.DivFOp(
+        arith.MulFOp(input_tensor, center_num).result, center_den
     ).result
 
-    p = tosa.MulOp(
-        result_type,
-        tosa.AddOp(result_type, input_tensor, one).result,
-        half,
-        shift,
+    lower_p = arith.MulFOp(
+        arith.SubFOp(one, magnitude).result, constant(0.5)
     ).result
-    ndtri = _ndtri_approx(p, result_type, input_dtype, input_shape)
-    return tosa.MulOp(result_type, ndtri, inv_sqrt2, shift).result
+    z = math.SqrtOp(arith.NegFOp(math.LogOp(lower_p).result).result).result
+    tail_num = poly(z, (1.641345311, 3.429567803, -1.624906493, -1.970840454))
+    tail_den = poly(z, (1.637067800, 3.543889200, 1.0))
+    tail = arith.DivFOp(
+        math.CopySignOp(tail_num, input_tensor).result, tail_den
+    ).result
+    in_tail = arith.CmpFOp(
+        arith.CmpFPredicate.OGT, magnitude, constant(0.7)
+    ).result
+    estimate = arith.SelectOp(in_tail, tail, center).result
+    slope_factor = constant(1.1283791670955126)
+    for _ in range(2):
+        residual = arith.SubFOp(
+            math.ErfOp(estimate).result, input_tensor
+        ).result
+        exponent = arith.MulFOp(arith.NegFOp(estimate).result, estimate).result
+        slope = arith.MulFOp(slope_factor, math.ExpOp(exponent).result).result
+        estimate = arith.SubFOp(
+            estimate, arith.DivFOp(residual, slope).result
+        ).result
+
+    is_endpoint = arith.CmpFOp(arith.CmpFPredicate.OEQ, magnitude, one).result
+    signed_inf = math.CopySignOp(constant(float("inf")), input_tensor).result
+    result = arith.SelectOp(is_endpoint, signed_inf, estimate).result
+    if work_type != output_type:
+        result = tosa.CastOp(output_type, result).result
+    return result
 
 
 def _cummaxmin_op(node, symbol_table, is_max: bool):
@@ -13488,122 +13154,24 @@ def embedding_bag_op(node: EmbeddingBagOp, symbol_table):
 
 
 def cdist_forward_op(node: CdistForwardOp, symbol_table):
-    """
-    Compute pairwise distance between two sets of vectors.
+    """Lower direct or augmented-MM CPU distances with batch broadcasting."""
+    from ._distance import lower_cdist_forward
 
-    _cdist_forward(x1, x2, p, compute_mode) -> Tensor
+    return lower_cdist_forward(node, symbol_table)
 
-    x1: [M, D] (2D input)
-    x2: [N, D]
-    p: distance order (p-norm), typically 2.0 for Euclidean
-    output: [M, N]
 
-    Implements: d(x1[i], x2[j]) = ||x1[i] - x2[j]||_p
+def pdist_backward_op(node: PdistBackwardOp, symbol_table):
+    """Use the supplied distances and accumulate each original pair's gradient."""
+    from ._distance import lower_pdist_backward
 
-    For p=2 (Euclidean):
-    d[i,j] = sqrt(sum_k((x1[i,k] - x2[j,k])^2))
-           = sqrt(sum_k(x1[i,k]^2) + sum_k(x2[j,k]^2) - 2*sum_k(x1[i,k]*x2[j,k]))
-    """
-    x1 = symbol_table.get((str(node.args[0]), 0), node.args[0])
-    x2 = symbol_table.get((str(node.args[1]), 0), node.args[1])
-    p = node.args[2] if len(node.args) > 2 else 2.0
+    return lower_pdist_backward(node, symbol_table)
 
-    x1_type = ir.RankedTensorType(x1.type)
-    x2_type = ir.RankedTensorType(x2.type)
-    x1_shape = list(x1_type.shape)
-    x2_shape = list(x2_type.shape)
-    element_type = x1_type.element_type
 
-    # For 2D inputs: x1=[M,D], x2=[N,D] -> output=[M,N]
-    M = x1_shape[0]
-    D = x1_shape[1]
-    N = x2_shape[0]
+def cdist_backward_op(node: CdistBackwardOp, symbol_table):
+    """Return the expanded X1 gradient required by the private ATen schema."""
+    from ._distance import lower_cdist_backward
 
-    output_shape = [M, N]
-    output_type = ir.RankedTensorType.get(output_shape, element_type)
-
-    # Step 1: Compute x1^2 and sum along D axis -> [M, 1]
-    shift = _create_mul_shift_operand()
-    x1_sq = tosa.MulOp(
-        ir.RankedTensorType.get(x1_shape, element_type), x1, x1, shift
-    )
-    # Sum x1^2 along D axis
-    axis_attr_1 = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 1)
-    x1_sq_sum = tosa.ReduceSumOp(x1_sq.result, axis_attr_1)
-
-    # Step 2: Compute x2^2 and sum along D axis -> [N, 1]
-    x2_sq = tosa.MulOp(
-        ir.RankedTensorType.get(x2_shape, element_type), x2, x2, shift
-    )
-    x2_sq_sum = tosa.ReduceSumOp(x2_sq.result, axis_attr_1)
-
-    # Step 3: Compute x1 @ x2.T -> [M, N]
-    # First transpose x2: [N, D] -> [D, N]
-    perm_attr = _create_permutation_attr([1, 0])
-    x2_t = tosa.TransposeOp(
-        ir.RankedTensorType.get([D, N], element_type), x2, perm_attr
-    )
-
-    # Reshape for batch matmul: [1, M, D] @ [1, D, N] -> [1, M, N]
-    x1_3d_shape_operand = _create_shape_operand([1, M, D])
-    x1_3d = tosa.ReshapeOp(x1, x1_3d_shape_operand)
-    x2_t_3d_shape_operand = _create_shape_operand([1, D, N])
-    x2_t_3d = tosa.ReshapeOp(x2_t.result, x2_t_3d_shape_operand)
-
-    # Use matmul
-    matmul_type = ir.RankedTensorType.get([1, M, N], element_type)
-    a_zp = _create_zero_point_tensor(x1_3d.result)
-    b_zp = _create_zero_point_tensor(x2_t_3d.result)
-    matmul_result = tosa.MatMulOp(
-        matmul_type, x1_3d.result, x2_t_3d.result, a_zp, b_zp
-    )
-
-    # Reshape back to [M, N]
-    final_shape_operand = _create_shape_operand([M, N])
-    dot_product = tosa.ReshapeOp(matmul_result.result, final_shape_operand)
-
-    # Step 4: Broadcast x1_sq_sum to [M, N] and x2_sq_sum to [M, N]
-    # x1_sq_sum: [M, 1] -> broadcast add with x2_sq_sum.T: [1, N]
-    x2_sq_sum_t_shape_operand = _create_shape_operand([1, N])
-    x2_sq_sum_t = tosa.ReshapeOp(
-        x2_sq_sum.results[0], x2_sq_sum_t_shape_operand
-    )
-
-    # x1_sq_sum[M,1] + x2_sq_sum[1,N] -> [M, N] via broadcasting
-    sum_sq = tosa.AddOp(output_type, x1_sq_sum.results[0], x2_sq_sum_t.result)
-
-    # Step 5: Compute sum_sq - 2 * dot_product
-    two_type = ir.RankedTensorType.get([1, 1], element_type)
-    two_attr = ir.DenseElementsAttr.get_splat(
-        two_type, ir.FloatAttr.get(element_type, 2.0)
-    )
-    two_const = tosa.ConstOp(two_attr)
-
-    # 2 * dot_product
-    shift = _create_mul_shift_operand()
-    two_dot = tosa.MulOp(
-        output_type, two_const.result, dot_product.result, shift
-    )
-
-    # sum_sq - 2*dot_product
-    dist_sq = tosa.SubOp(output_type, sum_sq.result, two_dot.result)
-
-    # Step 6: sqrt for p=2
-    # TOSA doesn't have sqrt, use rsqrt and reciprocal: sqrt(x) = x * rsqrt(x)
-    # But need to handle zeros. For simplicity, add small epsilon
-    eps_attr = ir.DenseElementsAttr.get_splat(
-        ir.RankedTensorType.get([1, 1], element_type),
-        ir.FloatAttr.get(element_type, 1e-12),
-    )
-    eps_const = tosa.ConstOp(eps_attr)
-    dist_sq_eps = tosa.AddOp(output_type, dist_sq.result, eps_const.result)
-
-    rsqrt_result = tosa.RsqrtOp(output_type, dist_sq_eps.result)
-    dist = tosa.MulOp(
-        output_type, dist_sq_eps.result, rsqrt_result.result, shift
-    )
-
-    return dist
+    return lower_cdist_backward(node, symbol_table)
 
 
 def local_scalar_dense_op(node: LocalScalarDenseOp, symbol_table):
@@ -13677,6 +13245,8 @@ def resize_op(node: ResizeOp, symbol_table):
     for dim in new_size:
         output_numel *= dim
 
+    if output_numel == 0 or input_numel == 0:
+        return tensor.EmptyOp(new_size, element_type)
     output_type = ir.RankedTensorType.get(new_size, element_type)
 
     # Flatten input tensor to 1D
@@ -14571,6 +14141,7 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
 
 
 ops_registry = {
+    "RangeLogspaceOp": lower_logspace,
     "AddOp": add_op,
     "AddCDivOp": addcdiv_op,
     "AddCMulOp": addcmul_op,
@@ -14689,6 +14260,7 @@ ops_registry = {
     "LtScalarOp": lt_scalar_op,
     # IndexSelectOp moved to linalg.py (full implementation)
     "ArangeStartStepOp": arange_start_step_op,
+    "RangeOp": range_op,
     "ArgMinOp": argmin_op,
     "MinDimOp": min_dim_op,
     # ScatterAddOp moved to linalg.py (full implementation)
@@ -14785,28 +14357,36 @@ ops_registry = {
     "SpecialLogNdtrOp": special_log_ndtr_op,
     "SpecialNdtriOp": special_ndtri_op,
     "SpecialSphericalBesselJ0Op": special_spherical_bessel_j0_op,
-    "SpecialShiftedChebyshevPolynomialTOp": special_shifted_chebyshev_polynomial_t_op,
-    "SpecialShiftedChebyshevPolynomialUOp": special_shifted_chebyshev_polynomial_u_op,
-    "SpecialShiftedChebyshevPolynomialVOp": special_shifted_chebyshev_polynomial_v_op,
-    "SpecialShiftedChebyshevPolynomialWOp": special_shifted_chebyshev_polynomial_w_op,
+    "SpecialShiftedChebyshevPolynomialTOp": partial(
+        lower_polynomial, kind="t", shifted=True
+    ),
+    "SpecialShiftedChebyshevPolynomialUOp": partial(
+        lower_polynomial, kind="u", shifted=True
+    ),
+    "SpecialShiftedChebyshevPolynomialVOp": partial(
+        lower_polynomial, kind="v", shifted=True
+    ),
+    "SpecialShiftedChebyshevPolynomialWOp": partial(
+        lower_polynomial, kind="w", shifted=True
+    ),
     "SpecialModifiedBesselK0Op": special_modified_bessel_k0_op,
     "SpecialModifiedBesselK1Op": special_modified_bessel_k1_op,
     "SpecialScaledModifiedBesselK0Op": special_scaled_modified_bessel_k0_op,
     "SpecialScaledModifiedBesselK1Op": special_scaled_modified_bessel_k1_op,
-    "SpecialZetaOp": special_zeta_op,
-    "SpecialLegendrePolynomialPOp": special_legendre_polynomial_p_op,
-    "SpecialChebyshevPolynomialTOp": special_chebyshev_polynomial_t_op,
-    "SpecialChebyshevPolynomialUOp": special_chebyshev_polynomial_u_op,
-    "SpecialChebyshevPolynomialVOp": special_chebyshev_polynomial_v_op,
-    "SpecialChebyshevPolynomialWOp": special_chebyshev_polynomial_w_op,
-    "SpecialHermitePolynomialHOp": special_hermite_polynomial_h_op,
-    "SpecialHermitePolynomialHeOp": special_hermite_polynomial_he_op,
-    "SpecialLaguerrePolynomialLOp": special_laguerre_polynomial_l_op,
-    "SpecialAiryAiOp": special_airy_ai_op,
-    "SpecialBesselJ0Op": special_bessel_j0_op,
-    "SpecialBesselJ1Op": special_bessel_j1_op,
-    "SpecialBesselY0Op": special_bessel_y0_op,
-    "SpecialBesselY1Op": special_bessel_y1_op,
+    "SpecialZetaOp": lower_zeta,
+    "SpecialLegendrePolynomialPOp": partial(lower_polynomial, kind="p"),
+    "SpecialChebyshevPolynomialTOp": partial(lower_polynomial, kind="t"),
+    "SpecialChebyshevPolynomialUOp": partial(lower_polynomial, kind="u"),
+    "SpecialChebyshevPolynomialVOp": partial(lower_polynomial, kind="v"),
+    "SpecialChebyshevPolynomialWOp": partial(lower_polynomial, kind="w"),
+    "SpecialHermitePolynomialHOp": partial(lower_polynomial, kind="h"),
+    "SpecialHermitePolynomialHeOp": partial(lower_polynomial, kind="he"),
+    "SpecialLaguerrePolynomialLOp": partial(lower_polynomial, kind="l"),
+    "SpecialAiryAiOp": airy_ai,
+    "SpecialBesselJ0Op": partial(bessel, order=0),
+    "SpecialBesselJ1Op": partial(bessel, order=1),
+    "SpecialBesselY0Op": partial(bessel, order=0, second=True),
+    "SpecialBesselY1Op": partial(bessel, order=1, second=True),
     # Cumulative operations
     "CummaxOp": cummax_op,
     "CumminOp": cummin_op,
@@ -14857,6 +14437,8 @@ ops_registry = {
     # Core Aten remaining operations
     "EmbeddingBagOp": embedding_bag_op,
     "CdistForwardOp": cdist_forward_op,
+    "CdistBackwardOp": cdist_backward_op,
+    "PdistBackwardOp": pdist_backward_op,
     # PdistForwardOp is implemented in linalg.py for correct upper-triangular extraction
     # FftR2cOp is implemented in linalg.py using DFT matrix multiplication
     "LocalScalarDenseOp": local_scalar_dense_op,

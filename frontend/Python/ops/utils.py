@@ -163,13 +163,13 @@ def mlir_element_attr_get(type_name, value):
     """
     match type_name:
         case TensorDType.Float16:
-            return ir.FloatAttr.get(ir.F16Type.get(), value)
+            return ir.FloatAttr.get(ir.F16Type.get(), float(value))
         case TensorDType.BFloat16:
-            return ir.FloatAttr.get(ir.BF16Type.get(), value)
+            return ir.FloatAttr.get(ir.BF16Type.get(), float(value))
         case TensorDType.Float32:
-            return ir.FloatAttr.get(ir.F32Type.get(), value)
+            return ir.FloatAttr.get(ir.F32Type.get(), float(value))
         case TensorDType.Float64:
-            return ir.FloatAttr.get(ir.F64Type.get(), value)
+            return ir.FloatAttr.get(ir.F64Type.get(), float(value))
         case TensorDType.Int8:
             return ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(8), int(value)

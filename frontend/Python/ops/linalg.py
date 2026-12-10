@@ -20,6 +20,8 @@
 
 import array
 import copy
+import math as python_math
+import numbers
 
 import buddy_mlir.ir as ir
 import numpy
@@ -71,7 +73,6 @@ from ._sym_metadata import (
     sym_stride_op,
 )
 from .utils import *
-from .utils import _index, _loops
 
 
 def _safe_get_permutation(perm: list[int]) -> ir.AffineMap:
@@ -559,53 +560,46 @@ def masked_fill_op(
     return op
 
 
-def slice_op(
-    node: SliceOp,
-    symbol_table: dict[tuple[str, int], ir.Operation],
-):
-    """
-    Import the tensor slice operation.
-    From buddy SliceOp to MLIR tensor `extract_slice` operation.
+def slice_op(node: SliceOp, symbol_table):
+    """Lower ATen slicing with Python's clamping and negative-index rules."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    source_type = ir.RankedTensorType(source.type)
+    shape = list(source_type.shape)
+    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
+    start = node.args[2] if len(node.args) > 2 else node.kwargs.get("start")
+    end = node.args[3] if len(node.args) > 3 else node.kwargs.get("end")
+    step = node.args[4] if len(node.args) > 4 else node.kwargs.get("step", 1)
+    if dim < 0:
+        dim += len(shape)
+    if not 0 <= dim < len(shape) or any(size < 0 for size in shape):
+        raise NotImplementedError("slice requires a static input shape")
+    if step <= 0:
+        raise ValueError("slice step must be positive")
+    start, end, step = slice(start, end, step).indices(shape[dim])
+    offsets = [0] * len(shape)
+    strides = [1] * len(shape)
+    sizes = list(shape)
+    sizes[dim] = len(range(start, end, step))
+    offsets[dim] = start
+    strides[dim] = step
+    if sizes == shape:
+        return source
+    if 0 in sizes:
+        # An empty slice can start at the extent of an axis. It has no elements
+        # to copy, and tensor.extract_slice requires an in-bounds offset.
+        return tensor.EmptyOp(sizes, source_type.element_type)
 
-    Note: This op, get the slice of input node1.
-    Args:
-        node: Containing information from the input graph node.
-        symbol_table: A dictionary mapping symbols to their corresponding
-        operations.
-
-    Returns:
-        op: The operation return the tensor.extract_slice op.
-    """
-    input1 = symbol_table.get((str(node.args[0]), 0))
-    if input1 is None:
-        return
-    dim = int(node.args[1])
-    start = int(node.args[2])
-    end = int(node.args[3])
-    input_shape = ir.RankedTensorType(input1.type).shape
-    if end > input_shape[dim]:
-        end = input_shape[dim]
-    if len(node.args) < 5:
-        step = 1
-    else:
-        step = node.args[4]
-    offset = [0 for x in input_shape]
-    offset[dim] = start
-    offset_attr = ir._denseI64ArrayAttr(offset, None)
-    output_shape = list(node.tensor_meta["shape"])
-    size_attr = ir._denseI64ArrayAttr(output_shape, None)
-    stride = [1 for x in output_shape]
-    stride[dim] = step
-    stride_attr = ir._denseI64ArrayAttr(stride, None)
-    dtype = node.tensor_meta["dtype"]
-    dtype = mlir_element_type_get(dtype)
-    tensor_type = ir.RankedTensorType.get(output_shape, dtype)
-
-    op = tensor.ExtractSliceOp(
-        tensor_type, input1, [], [], [], offset_attr, size_attr, stride_attr
+    result_type = ir.RankedTensorType.get(sizes, source_type.element_type)
+    return tensor.ExtractSliceOp(
+        result_type,
+        source,
+        [],
+        [],
+        [],
+        ir._denseI64ArrayAttr(offsets, None),
+        ir._denseI64ArrayAttr(sizes, None),
+        ir._denseI64ArrayAttr(strides, None),
     )
-
-    return op
 
 
 def expand_op(
@@ -694,14 +688,293 @@ def expand_op(
     return op
 
 
-def to_copy_op(
-    node: ToCopyOp,
-    symbol_table: dict[tuple[str, int], ir.Operation],
-):
-    """Lower ``aten._to_copy`` using the shared element type conversion rules."""
-    from .tosa import convert_element_type_op
+def _integer_sign_cast(value, target_type):
+    return ir.Operation.create(
+        "builtin.unrealized_conversion_cast",
+        operands=[value],
+        results=[target_type],
+    ).results[0]
 
-    return convert_element_type_op(node, symbol_table)
+
+def _cast_unsigned_scalar(value, target_type):
+    source_type = value.type
+    if isinstance(source_type, ir.IntegerType) and source_type.is_unsigned:
+        value = _integer_sign_cast(
+            value, ir.IntegerType.get_signless(source_type.width)
+        )
+        if isinstance(target_type, (ir.FloatType, ir.BF16Type)):
+            return arith.UIToFPOp(target_type, value).result
+        if (
+            isinstance(target_type, ir.IntegerType)
+            and not target_type.is_unsigned
+        ):
+            if target_type.width > source_type.width:
+                return arith.ExtUIOp(target_type, value).result
+            return _cast_copy_scalar(value, target_type)
+    unsigned_result = (
+        isinstance(target_type, ir.IntegerType) and target_type.is_unsigned
+    )
+    if unsigned_result:
+        storage = ir.IntegerType.get_signless(target_type.width)
+        return _integer_sign_cast(
+            _cast_copy_scalar(value, storage), target_type
+        )
+    return _cast_copy_scalar(value, target_type)
+
+
+def _cast_copy_scalar(value, target_type):
+    """Convert one scalar using ATen's CPU dtype rules."""
+    source_type = value.type
+    if source_type == target_type:
+        return value
+
+    bool_type = ir.IntegerType.get_signless(1)
+    if isinstance(source_type, ir.ComplexType):
+        real = complex_dialect.ReOp(value).result
+        if target_type == bool_type or isinstance(target_type, ir.ComplexType):
+            imag = complex_dialect.ImOp(value).result
+            if target_type == bool_type:
+                return arith.OrIOp(
+                    _cast_copy_scalar(real, bool_type),
+                    _cast_copy_scalar(imag, bool_type),
+                ).result
+            component = target_type.element_type
+            return complex_dialect.CreateOp(
+                target_type,
+                _cast_copy_scalar(real, component),
+                _cast_copy_scalar(imag, component),
+            ).result
+        return _cast_copy_scalar(real, target_type)
+    if isinstance(target_type, ir.ComplexType):
+        component = target_type.element_type
+        zero = arith.ConstantOp(
+            component, ir.FloatAttr.get(component, 0.0)
+        ).result
+        return complex_dialect.CreateOp(
+            target_type, _cast_copy_scalar(value, component), zero
+        ).result
+
+    source_int = isinstance(source_type, ir.IntegerType)
+    target_int = isinstance(target_type, ir.IntegerType)
+    if (source_int and source_type.is_unsigned) or (
+        target_int and target_type.is_unsigned
+    ):
+        return _cast_unsigned_scalar(value, target_type)
+    if target_type == bool_type:
+        if source_int:
+            zero = arith.ConstantOp(source_type, 0).result
+            return arith.CmpIOp(arith.CmpIPredicate.ne, value, zero).result
+        zero = arith.ConstantOp(
+            source_type, ir.FloatAttr.get(source_type, 0.0)
+        ).result
+        return arith.CmpFOp(arith.CmpFPredicate.UNE, value, zero).result
+    if source_int and target_int:
+        if source_type.width > target_type.width:
+            return arith.TruncIOp(target_type, value).result
+        operation = arith.ExtUIOp if source_type == bool_type else arith.ExtSIOp
+        return operation(target_type, value).result
+    if source_int:
+        operation = (
+            arith.UIToFPOp if source_type == bool_type else arith.SIToFPOp
+        )
+        return operation(target_type, value).result
+    if target_int:
+        if target_type.width < 32:
+            wide = arith.FPToSIOp(ir.IntegerType.get_signless(32), value).result
+            return arith.TruncIOp(target_type, wide).result
+        return arith.FPToSIOp(target_type, value).result
+
+    float_width = {"f16": 16, "bf16": 16, "f32": 32, "f64": 64}
+    source_width, target_width = (
+        float_width[str(ty)] for ty in (source_type, target_type)
+    )
+    if source_width == target_width:
+        value = arith.ExtFOp(ir.F32Type.get(), value).result
+        return arith.TruncFOp(target_type, value).result
+    operation = arith.ExtFOp if source_width < target_width else arith.TruncFOp
+    return operation(target_type, value).result
+
+
+def ldexp_op(node: LdexpOp, symbol_table):
+    """Use the native scalar CPU ldexp path for an integral exponent."""
+    from buddy_mlir.dialects import llvm
+
+    lhs, rhs = [symbol_table[(str(value), 0)] for value in node.args[:2]]
+    lhs_type, rhs_type = (ir.RankedTensorType(v.type) for v in (lhs, rhs))
+    base_type, exponent_type = lhs_type.element_type, rhs_type.element_type
+    output_shape = list(node.tensor_meta["shape"])
+    if any(size < 0 for size in output_shape):
+        raise NotImplementedError("ldexp requires a static broadcast result")
+    output_type = mlir_element_type_get(node.tensor_meta["dtype"])
+    real = {"f16", "bf16", "f32", "f64"}
+    if str(output_type) not in real:
+        raise NotImplementedError(
+            "ldexp lowering requires a real floating-point result"
+        )
+    output = tensor.EmptyOp(output_shape, output_type).result
+    if 0 in output_shape:
+        return output
+    rank = len(output_shape)
+
+    def index_map(input_type):
+        offset = rank - len(input_type.shape)
+        return ir.AffineMapAttr.get(
+            ir.AffineMap.get(
+                rank,
+                0,
+                [
+                    ir.AffineConstantExpr.get(0)
+                    if size == 1
+                    else ir.AffineDimExpr.get(offset + axis)
+                    for axis, size in enumerate(input_type.shape)
+                ],
+            )
+        )
+
+    integral_exponent = isinstance(exponent_type, ir.IntegerType)
+    native = (
+        str(base_type) in real
+        and integral_exponent
+        and base_type == output_type
+    )
+    if native:
+        if exponent_type.width == 1:
+            raise NotImplementedError(
+                "PyTorch CPU ldexp rejects a boolean exponent for a floating input"
+            )
+        f64 = ir.F64Type.get()
+        i32 = ir.IntegerType.get_signless(32)
+        function_type = ir.Type.parse("!llvm.func<f64 (f64, i32)>")
+        arg_attrs = ir.ArrayAttr.get(
+            [
+                ir.DictAttr.get({}),
+                ir.DictAttr.get({"llvm.signext": ir.UnitAttr.get()}),
+            ]
+        )
+        module = ir.InsertionPoint.current.block.owner.operation
+        while module.parent is not None:
+            module = module.parent
+        block = module.regions[0].blocks[0]
+        for view in block.operations:
+            attrs = view.operation.attributes
+            if (
+                "sym_name" in attrs
+                and ir.StringAttr(attrs["sym_name"]).value == "ldexp"
+            ):
+                if (
+                    view.operation.name != "llvm.func"
+                    or ir.TypeAttr(attrs["function_type"]).value
+                    != function_type
+                    or attrs["arg_attrs"] != arg_attrs
+                ):
+                    raise ValueError("conflicting native ldexp declaration")
+                break
+        else:
+            with ir.InsertionPoint(block):
+                llvm.LLVMFuncOp(
+                    "ldexp", ir.TypeAttr.get(function_type), arg_attrs=arg_attrs
+                )
+    else:
+        # Power is rounded in its own promoted dtype before multiplying by self.
+        if str(exponent_type) in real:
+            power_type = exponent_type
+            if len(rhs_type.shape) == 0 and str(base_type) in {
+                "f16",
+                "bf16",
+                "f64",
+            }:
+                order = {"f16": 0, "bf16": 0, "f32": 1, "f64": 2}
+                if {str(base_type), str(exponent_type)} == {"f16", "bf16"}:
+                    power_type = ir.F32Type.get()
+                elif order[str(base_type)] > order[str(exponent_type)]:
+                    power_type = base_type
+        elif integral_exponent:
+            if not isinstance(base_type, ir.IntegerType):
+                power_type = base_type
+            else:
+                power_type = output_type
+        else:
+            raise NotImplementedError("unsupported ldexp exponent type")
+
+    parallel = ir.Attribute.parse("#linalg.iterator_type<parallel>")
+    operation = linalg.GenericOp(
+        [output.type],
+        [lhs, rhs],
+        [output],
+        ir.ArrayAttr.get(
+            [
+                index_map(lhs_type),
+                index_map(rhs_type),
+                ir.AffineMapAttr.get(_safe_get_permutation(list(range(rank)))),
+            ]
+        ),
+        ir.ArrayAttr.get([parallel] * rank),
+    )
+    body = ir.Block.create_at_start(
+        operation.region, [base_type, exponent_type, output_type]
+    )
+    with ir.InsertionPoint(body):
+        base, exponent = body.arguments[:2]
+        if native:
+            value = llvm.CallOp(
+                f64,
+                [
+                    _cast_copy_scalar(base, f64),
+                    _cast_copy_scalar(exponent, i32),
+                ],
+                [],
+                ir.DenseI32ArrayAttr.get([]),
+                callee=ir.FlatSymbolRefAttr.get("ldexp"),
+                arg_attrs=arg_attrs,
+            ).result
+            result = _cast_copy_scalar(value, output_type)
+        else:
+            work_type = (
+                ir.F32Type.get()
+                if str(power_type) in {"f16", "bf16"}
+                else power_type
+            )
+            power = math.Exp2Op(_cast_copy_scalar(exponent, work_type)).result
+            power = _cast_copy_scalar(power, power_type)
+            result = arith.MulFOp(
+                _cast_copy_scalar(base, output_type),
+                _cast_copy_scalar(power, output_type),
+            ).result
+        linalg.YieldOp([result])
+    return operation.result
+
+
+def _cast_copy_tensor(source, shape, dtype=None):
+    if dtype is None:
+        dtype = shape
+        shape = list(ir.RankedTensorType(source.type).shape)
+    output = tensor.EmptyOp(shape, dtype).result
+    if 0 in shape:
+        return output
+    index_map = ir.AffineMapAttr.get(
+        _safe_get_permutation(list(range(len(shape))))
+    )
+    parallel = ir.Attribute.parse("#linalg.iterator_type<parallel>")
+    operation = linalg.GenericOp(
+        [output.type],
+        [source],
+        [output],
+        ir.ArrayAttr.get([index_map, index_map]),
+        ir.ArrayAttr.get([parallel] * len(shape)),
+    )
+    source_dtype = ir.RankedTensorType(source.type).element_type
+    block = ir.Block.create_at_start(operation.region, [source_dtype, dtype])
+    with ir.InsertionPoint(block):
+        linalg.YieldOp([_cast_copy_scalar(block.arguments[0], dtype)])
+    return operation.result
+
+
+def to_copy_op(node: ToCopyOp, symbol_table):
+    """Copy into the requested CPU dtype without altering the tensor's shape."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    shape = list(node.tensor_meta["shape"])
+    dtype = mlir_element_type_get(node.tensor_meta["dtype"])
+    return _cast_copy_tensor(source, shape, dtype)
 
 
 def rsub_op(
@@ -799,6 +1072,8 @@ def pow_op(
     if input1 is None:
         return
     value = node.args[1]
+    if not isinstance(value, numbers.Real):
+        raise NotImplementedError("pow scalar exponent must be a real constant")
     output_shape = ir.RankedTensorType(input1.type).shape
     dtype = node.tensor_meta["dtype"]
     dtype = mlir_element_type_get(dtype)
@@ -808,10 +1083,7 @@ def pow_op(
     # Handle scalar (0-dim) tensors specially using math ops directly
     if len(output_shape) == 0:
         # For scalar tensors, use math.powf directly
-        if isinstance(value, (int, float)):
-            exp_value = float(value)
-        else:
-            exp_value = 2.0
+        exp_value = float(value)
 
         # Create exponent constant
         exp_const = arith.ConstantOp(
@@ -826,9 +1098,14 @@ def pow_op(
         ).result
 
     # Check if value is an integer-valued number (not string)
-    is_integer_valued = (
-        not isinstance(value, str) and abs(int(value) - float(value)) < 1e-6
-    )
+    is_integer_valued = python_math.isfinite(value) and value == int(value)
+    # math.fpowi's exponent is i32. Large floating-point powers must keep
+    # their value through powf rather than silently truncate to an i32.
+    input_element_type = ir.RankedTensorType(input1.type).element_type
+    if str(input_element_type).startswith(("f", "bf")) and not (
+        -(1 << 31) < value < (1 << 31)
+    ):
+        is_integer_valued = False
 
     if is_integer_valued:
         # value is an integer-valued float (e.g., 2.0), convert to int
@@ -887,10 +1164,7 @@ def pow_op(
         output = tensor.EmptyOp(output_shape, dtype)
 
         # Create constant for the exponent
-        if isinstance(value, (int, float)):
-            exp_value = float(value)
-        else:
-            exp_value = 2.0  # Default to square if string
+        exp_value = float(value)
 
         op = linalg.GenericOp(
             [tensor_type],
@@ -3172,62 +3446,62 @@ def equal_op(
 
 
 def copy_op(node: CopyOp, symbol_table):
-    """
-    Import the tensor copy operation.
-    Converts Buddy CopyOp to an equivalent MLIR operation.
+    """Lower functional aten.copy by broadcasting src to self's shape."""
+    destination = symbol_table[(str(node.args[0]), 0)]
+    source = symbol_table[(str(node.args[1]), 0)]
+    destination_type = ir.RankedTensorType(destination.type)
+    source_type = ir.RankedTensorType(source.type)
+    dtype = destination_type.element_type
+    if source_type.element_type != dtype:
+        raise NotImplementedError("aten.copy dtype conversion is unsupported")
 
-    This operation copies data from the source tensor to the destination tensor.
-    """
-    input1 = symbol_table.get((str(node.args[0]), 0))
-    input2 = symbol_table.get((str(node.args[1]), 0))
+    destination_shape = list(destination_type.shape)
+    rank = len(destination_shape)
+    offset = rank - len(source_type.shape)
+    if offset < 0:
+        raise ValueError("aten.copy source rank exceeds destination rank")
+    source_indices = []
+    for dim, source_size in enumerate(source_type.shape, start=offset):
+        destination_size = destination_shape[dim]
+        if source_size == 1:
+            source_indices.append(ir.AffineConstantExpr.get(0))
+        elif (
+            source_size == destination_size
+            or min(source_size, destination_size) < 0
+        ):
+            source_indices.append(ir.AffineDimExpr.get(dim))
+        else:
+            raise ValueError(
+                "aten.copy source is not broadcastable to destination"
+            )
 
-    output_shape = list(node.tensor_meta["shape"])
-    dtype = node.tensor_meta["dtype"]
-    mlir_dtype = mlir_element_type_get(dtype)
-    tensor_type = ir.RankedTensorType.get(output_shape, mlir_dtype)
-
-    input1_rank = len(ir.RankedTensorType(input1.type).shape)
-    input2_rank = len(ir.RankedTensorType(input2.type).shape)
-
-    if input1_rank > 0 and input2_rank == 0:
-        scalar = tensor.ExtractOp(input2, []).result
-        return tensor.SplatOp(tensor_type, scalar, []).result
-
-    output = tensor.EmptyOp(output_shape, mlir_dtype)
-    generic_map = _safe_get_permutation([i for i in range(len(output_shape))])
-    op = linalg.GenericOp(
-        [tensor_type],
-        [input2],
-        [input1],
+    sizes = [
+        tensor.DimOp(
+            destination, arith.ConstantOp(ir.IndexType.get(), axis).result
+        ).result
+        if size < 0
+        else size
+        for axis, size in enumerate(destination_shape)
+    ]
+    output = tensor.EmptyOp(sizes, dtype).result
+    if 0 in destination_shape and all(size >= 0 for size in destination_shape):
+        return output
+    maps = [
+        ir.AffineMap.get(rank, 0, source_indices),
+        ir.AffineMap.get_identity(rank),
+    ]
+    generic = linalg.GenericOp(
+        [output.type],
+        [source],
+        [output],
+        ir.ArrayAttr.get([ir.AffineMapAttr.get(mapping) for mapping in maps]),
         ir.ArrayAttr.get(
-            [
-                ir.AffineMapAttr.get(
-                    generic_map.get_submap(
-                        [i for i in range(len(output_shape))]
-                    )
-                ),
-                ir.AffineMapAttr.get(
-                    generic_map.get_submap(
-                        [i for i in range(len(output_shape))]
-                    )
-                ),
-            ]
-        ),
-        ir.ArrayAttr.get(
-            [ir.Attribute.parse("#linalg.iterator_type<parallel>")]
-            * len(output_shape)
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
         ),
     )
-    block = ir.Block.create_at_start(
-        op.region,
-        [
-            ir.RankedTensorType(input1.type).element_type,
-            ir.RankedTensorType(output.result.type).element_type,
-        ],
-    )
+    block = ir.Block.create_at_start(generic.region, [dtype, dtype])
     block.append(linalg.YieldOp([block.arguments[0]]))
-
-    return op
+    return generic
 
 
 def slice_scatter_op(node: SliceScatterOp, symbol_table):
@@ -3573,6 +3847,8 @@ def index_put_op(
     Returns:
         op: The MLIR operation representing the converted IndexPutOp.
     """
+    from buddy_mlir.dialects import cf
+
     output_shape = list(node.tensor_meta["shape"])
     dtype = node.tensor_meta["dtype"]
     mlir_dtype = mlir_element_type_get(dtype)
@@ -3635,6 +3911,17 @@ def index_put_op(
         if d >= len(input2) or input2[d] is None
     ]
     broadcast_rank = len(input3_shape) - len(non_index_dims)
+    indexed_dims = [d for d, index in enumerate(input2) if index is not None]
+    # Adjacent advanced indices replace their dimensions in-place. Separated
+    # advanced indices instead move the broadcast dimensions to the front.
+    contiguous_indices = bool(indexed_dims) and indexed_dims == list(
+        range(indexed_dims[0], indexed_dims[-1] + 1)
+    )
+    prefix_rank = indexed_dims[0] if contiguous_indices else 0
+    broadcast_positions = list(range(prefix_rank, prefix_rank + broadcast_rank))
+    non_index_positions = [
+        i for i in range(len(input3_shape)) if i not in broadcast_positions
+    ]
 
     # Vector path uses a single permutation_map for transfer_read/write.
     # Keep it on equal-rank source/destination updates only.
@@ -3701,7 +3988,7 @@ def index_put_op(
             return op
 
     # Fallback to scalar path
-    def _broadcast_index_tensor(value, target_shape):
+    def _broadcast_index_tensor(value, target_shape, dim):
         try:
             value_type = ir.RankedTensorType(value.type)
             value_shape = list(value_type.shape)
@@ -3710,6 +3997,30 @@ def index_put_op(
             elem_type = value.type
             target_type = ir.RankedTensorType.get(target_shape, elem_type)
             return tensor.SplatOp(target_type, value, []).result
+
+        if (
+            len(value_shape) == 1
+            and dim < len(target_shape)
+            and value_shape[0] == target_shape[dim]
+        ):
+            reshaped = (
+                [1] * dim
+                + [value_shape[0]]
+                + [1] * (len(target_shape) - dim - 1)
+            )
+            if reshaped != value_shape:
+                shape_ty = ir.Type.parse(f"!tosa.shape<{len(reshaped)}>")
+                index_ty = ir.IndexType.get()
+                shape_val = tosa.ConstShapeOp(
+                    shape_ty,
+                    ir.DenseElementsAttr.get(
+                        array.array("q", reshaped),
+                        type=index_ty,
+                        shape=[len(reshaped)],
+                    ),
+                ).result
+                value = tosa.ReshapeOp(value, shape_val).result
+                value_shape = reshaped
 
         if len(value_shape) == 0 and len(target_shape) > 0:
             scalar_val = tensor.ExtractOp(value, []).result
@@ -3761,22 +4072,37 @@ def index_put_op(
 
         return value
 
-    # Consecutive advanced indices replace their original axes. Separated
-    # advanced indices move their common broadcast axes to the front.
-    indexed = [i for i, value in enumerate(input2) if value is not None]
-    adjacent = indexed and indexed[-1] - indexed[0] + 1 == len(indexed)
-    start = indexed[0] if adjacent else 0
-    end = start + broadcast_rank
-    index_iter_shape = input3_shape[start:end]
-    basic_axes = list(range(start)) + list(range(end, len(input3_shape)))
-    basic_axis = dict(zip(non_index_dims, basic_axes, strict=True))
-    input2_memref = {}
-    for dim in indexed:
-        value = symbol_table[(str(input2[dim]), 0)]
-        index_tensor = _broadcast_index_tensor(value, index_iter_shape)
-        element_type = ir.RankedTensorType(index_tensor.type).element_type
-        memref_type = ir.MemRefType.get(index_iter_shape, element_type)
-        input2_memref[dim] = bufferization.ToBufferOp(memref_type, index_tensor)
+    index_iter_shape = [input3_shape[i] for i in broadcast_positions]
+
+    # Convert index tensors to memrefs.
+    # Prefer full-shape broadcast (covers complex patterns like col2im), and
+    # fall back to broadcast-index-shape for pure advanced-index cases.
+    input2_memref = []
+    input2_use_full_shape = []
+    for i in range(len(input2)):
+        if input2[i] is None:
+            input2_memref.append(None)
+            input2_use_full_shape.append(False)
+            continue
+        input2_ = symbol_table.get((str(input2[i]), 0))
+        if input2_ is None:
+            return
+        use_full_shape = True
+        try:
+            index_tensor = _broadcast_index_tensor(input2_, input3_shape, dim=i)
+            memref_shape = input3_shape
+        except ValueError:
+            use_full_shape = False
+            index_tensor = _broadcast_index_tensor(
+                input2_, index_iter_shape, dim=i
+            )
+            memref_shape = index_iter_shape
+        index_elem_type = ir.RankedTensorType(index_tensor.type).element_type
+        memref_type = ir.MemRefType.get(memref_shape, index_elem_type)
+        input2_memref.append(
+            bufferization.ToBufferOp(memref_type, index_tensor)
+        )
+        input2_use_full_shape.append(use_full_shape)
 
     input3_memref_element_type = input3.type.element_type
     input3_memref_type = ir.MemRefType.get(
@@ -3802,16 +4128,41 @@ def index_put_op(
 
             # Build store indices: use index tensors where available, loop vars otherwise
             store_index = []
+            non_index_cursor = 0
             for d in range(len(output_shape)):
-                if d in input2_memref:
-                    idx_access = val_index[start:end]
+                if d < len(input2) and input2[d] is not None:
+                    # Use corresponding index tensor
+                    # The index tensor should have shape matching input3_shape
+                    idx_access = (
+                        val_index
+                        if input2_use_full_shape[d]
+                        else [val_index[i] for i in broadcast_positions]
+                    )
                     idx_dim_val = memref.LoadOp(
                         input2_memref[d], idx_access
                     ).result
-                    idx_dim = arith.IndexCastOp(ir.IndexType.get(), idx_dim_val)
+                    index_type = ir.IndexType.get()
+                    idx_dim = arith.IndexCastOp(index_type, idx_dim_val).result
+                    zero = arith.ConstantOp(index_type, 0).result
+                    size = arith.ConstantOp(index_type, output_shape[d]).result
+                    negative = arith.CmpIOp(
+                        arith.CmpIPredicate.slt, idx_dim, zero
+                    ).result
+                    wrapped = arith.AddIOp(idx_dim, size).result
+                    idx_dim = arith.SelectOp(negative, wrapped, idx_dim).result
+                    lower_ok = arith.CmpIOp(
+                        arith.CmpIPredicate.sge, idx_dim, zero
+                    ).result
+                    upper_ok = arith.CmpIOp(
+                        arith.CmpIPredicate.slt, idx_dim, size
+                    ).result
+                    valid = arith.AndIOp(lower_ok, upper_ok).result
+                    cf.AssertOp(valid, "index_put index out of bounds")
                     store_index.append(idx_dim)
                 else:
-                    store_index.append(idx_vars[basic_axis[d]])
+                    source_pos = non_index_positions[non_index_cursor]
+                    store_index.append(idx_vars[source_pos])
+                    non_index_cursor += 1
 
             if accumulate:
                 # Load existing value and add
@@ -3884,6 +4235,22 @@ def ne_scalar_op(
     return cmp_op
 
 
+def _logaddexp_scan_value(left, right, negative_inf):
+    high = arith.MaximumFOp(left, right).result
+    low = arith.MinimumFOp(left, right).result
+    equal = arith.CmpFOp(arith.CmpFPredicate.OEQ, low, high).result
+    absolute_high = math.AbsFOp(high).result
+    positive_inf = arith.NegFOp(negative_inf).result
+    infinite = arith.CmpFOp(
+        arith.CmpFPredicate.OEQ, absolute_high, positive_inf
+    ).result
+    equal_infinity = arith.AndIOp(equal, infinite).result
+    difference = arith.SubFOp(low, high).result
+    correction = math.Log1pOp(math.ExpOp(difference).result).result
+    value = arith.AddFOp(high, correction).result
+    return arith.SelectOp(equal_infinity, high, value).result
+
+
 def _cumulative_tensor(
     input_tensor: ir.Value,
     output_shape: list[int],
@@ -3893,6 +4260,8 @@ def _cumulative_tensor(
 ):
     rank = len(output_shape)
     if rank == 0:
+        if op_kind == "logcumsumexp" and dim in (0, -1):
+            return input_tensor
         raise NotImplementedError(f"{op_kind} does not support rank-0 tensors")
     if dim < 0:
         dim += rank
@@ -3932,11 +4301,21 @@ def _cumulative_tensor(
     c0 = arith.ConstantOp(index_type, 0)
     c1 = arith.ConstantOp(index_type, 1)
     is_float = isinstance(mlir_dtype, (ir.FloatType, ir.BF16Type))
-    init_value = 0.0 if op_kind == "cumsum" else 1.0
-    if is_float:
-        init_val = arith.ConstantOp(mlir_dtype, float(init_value))
+    accumulator_type = mlir_dtype
+    if op_kind == "logcumsumexp":
+        if not is_float:
+            raise NotImplementedError(
+                "logcumsumexp requires real floating point input"
+            )
+        if isinstance(mlir_dtype, (ir.F16Type, ir.BF16Type)):
+            accumulator_type = ir.F32Type.get()
+        init_value = -float("inf")
     else:
-        init_val = arith.ConstantOp(mlir_dtype, int(init_value))
+        init_value = 0 if op_kind == "cumsum" else 1
+    if is_float:
+        init_val = arith.ConstantOp(accumulator_type, float(init_value))
+    else:
+        init_val = arith.ConstantOp(accumulator_type, init_value)
 
     idx_values = [None] * rank
 
@@ -3954,12 +4333,22 @@ def _cumulative_tensor(
                         new_val = arith.AddFOp(prev_val, curr_val).result
                     else:
                         new_val = arith.AddIOp(prev_val, curr_val).result
+                elif op_kind == "logcumsumexp":
+                    if curr_val.type != accumulator_type:
+                        curr_val = arith.ExtFOp(
+                            accumulator_type, curr_val
+                        ).result
+                    new_val = _logaddexp_scan_value(
+                        prev_val, curr_val, init_val.result
+                    )
+                elif is_float:
+                    new_val = arith.MulFOp(prev_val, curr_val).result
                 else:
-                    if is_float:
-                        new_val = arith.MulFOp(prev_val, curr_val).result
-                    else:
-                        new_val = arith.MulIOp(prev_val, curr_val).result
-                memref.StoreOp(new_val, output_memref, idx_values)
+                    new_val = arith.MulIOp(prev_val, curr_val).result
+                output = new_val
+                if new_val.type != mlir_dtype:
+                    output = arith.TruncFOp(mlir_dtype, new_val).result
+                memref.StoreOp(output, output_memref, idx_values)
                 scf.YieldOp([new_val])
             return
         if dim_idx == dim:
@@ -4043,17 +4432,9 @@ def logcumsumexp_op(
     if not isinstance(dim, int):
         raise NotImplementedError("logcumsumexp requires integer dim")
 
-    input_type = ir.RankedTensorType(input1.type)
-    exp_type = ir.RankedTensorType.get(
-        list(input_type.shape), input_type.element_type
+    return _cumulative_tensor(
+        input1, output_shape, dim, mlir_dtype, "logcumsumexp"
     )
-    exp_tensor = tosa.ExpOp(exp_type, input1).result
-
-    cumsum = _cumulative_tensor(
-        exp_tensor, output_shape, dim, mlir_dtype, "cumsum"
-    )
-    log_type = ir.RankedTensorType.get(output_shape, mlir_dtype)
-    return tosa.LogOp(log_type, cumsum).result
 
 
 def diagonal_scatter_op(
@@ -4475,189 +4856,102 @@ def gcd_op(
     ).result
 
 
-def sort_op(
-    node,
-    symbol_table: dict[tuple[str, int], ir.Operation],
-):
-    """
-    Converts a Buddy SortOp operation to MLIR operations.
+def sort_op(node, symbol_table):
+    """Stably sort along one static axis without mutating the input."""
+    from ._pool_conv_backward import _argument, _index, _loops
 
-    This is a bubble sort implementation using scf.ForOp loops for 2D tensors.
-    Returns (sorted_values, indices).
+    value = symbol_table[(str(_argument(node, 0, "self")), 0)]
+    value_type = ir.RankedTensorType(value.type)
+    shape = list(value_type.shape)
+    dtype = value_type.element_type
+    rank = len(shape)
+    if any(size < 0 for size in shape):
+        raise NotImplementedError("sort requires static dimensions")
+    axis = _argument(node, 1, "dim", -1)
+    descending = _argument(node, 2, "descending", False)
+    if not -max(rank, 1) <= axis < max(rank, 1):
+        raise ValueError("sort dimension out of range")
+    axis %= max(rank, 1)
 
-    Parameters:
-        node: The Buddy SortOp node containing the operation details and tensor metadata.
-        symbol_table (dict): A dictionary mapping tensor names to their corresponding MLIR operations.
+    i64 = ir.IntegerType.get_signless(64)
+    values_type = ir.MemRefType.get(shape, dtype)
+    indices_type = ir.MemRefType.get(shape, i64)
+    source = bufferization.ToBufferOp(values_type, value).result
+    values = memref.AllocOp(values_type, [], []).result
+    indices = memref.AllocOp(indices_type, [], []).result
+    memref.CopyOp(source, values)
 
-    Returns:
-        tuple: (values, indices) as MLIR operations.
-    """
-    shape_meta = node.tensor_meta["shape"]
-    dtype_meta = node.tensor_meta["dtype"]
+    zero, one = _index(0), _index(1)
 
-    # tensor_meta for sort contains tuple of (values_shape, indices_shape)
-    if isinstance(shape_meta, tuple):
-        output_shape = list(shape_meta[0])
-    else:
-        output_shape = list(shape_meta)
+    def initialize(position, _):
+        coord = position[axis] if rank else zero
+        idx = arith.IndexCastOp(i64, coord).result
+        memref.StoreOp(idx, indices, position)
+        return []
 
-    if isinstance(dtype_meta, tuple):
-        dtype = dtype_meta[0]
-    else:
-        dtype = dtype_meta
+    _loops([(zero, _index(size), one) for size in shape], [], initialize)
+    if rank and shape[axis] > 1:
+        passes = _index(shape[axis] - 1)
 
-    mlir_dtype = mlir_element_type_get(dtype)
-    input1 = symbol_table.get((str(node.args[0]), 0), node.args[0])
+        def sort_line(position, _):
+            def single_pass(pass_position, _):
+                limit = arith.SubIOp(passes, pass_position[0]).result
 
-    dim = node.args[1] if len(node.args) > 1 else -1
-    descending = node.args[2] if len(node.args) > 2 else False
-
-    if dim == -1:
-        dim += len(output_shape)
-
-    output_tensor_type = ir.RankedTensorType.get(output_shape, mlir_dtype)
-    indices_tensor_type = ir.RankedTensorType.get(
-        output_shape, ir.IntegerType.get_signless(64)
-    )
-
-    # Convert input to memref for in-place sorting
-    input_memref_type = ir.MemRefType.get(output_shape, mlir_dtype)
-    input_memref = bufferization.ToBufferOp(input_memref_type, input1)
-
-    # Create indices memref
-    indices_memref_type = ir.MemRefType.get(
-        output_shape, ir.IntegerType.get_signless(64)
-    )
-    indices_memref = memref.AllocOp(indices_memref_type, [], [])
-
-    # Initialize indices with sequential values along the sort dimension
-    lb = arith.ConstantOp(ir.IndexType.get(), 0)
-    step = arith.ConstantOp(ir.IndexType.get(), 1)
-    ub0 = arith.ConstantOp(ir.IndexType.get(), output_shape[0])
-    ub1 = arith.ConstantOp(ir.IndexType.get(), output_shape[1])
-
-    # Initialize indices: indices[i][j] = j (for dim=1)
-    init_loop0 = scf.ForOp(lb, ub0, step)
-    with ir.InsertionPoint(init_loop0.body):
-        init_loop1 = scf.ForOp(lb, ub1, step)
-        with ir.InsertionPoint(init_loop1.body):
-            idx_val = arith.IndexCastOp(
-                ir.IntegerType.get_signless(64), init_loop1.induction_variable
-            )
-            memref.StoreOp(
-                idx_val,
-                indices_memref,
-                [init_loop0.induction_variable, init_loop1.induction_variable],
-            )
-            scf.YieldOp(init_loop1.inner_iter_args)
-        scf.YieldOp(init_loop0.inner_iter_args)
-
-    # Bubble sort along dim=1
-    sort_size = output_shape[dim]
-    outer_ub = arith.ConstantOp(ir.IndexType.get(), sort_size - 1)
-
-    # Outer loop (over rows for 2D, dim=1)
-    row_loop = scf.ForOp(lb, ub0, step)
-    with ir.InsertionPoint(row_loop.body):
-        # Bubble sort passes
-        pass_loop = scf.ForOp(lb, outer_ub, step)
-        with ir.InsertionPoint(pass_loop.body):
-            # Compare adjacent elements
-            inner_ub = arith.SubIOp(outer_ub, pass_loop.induction_variable)
-            compare_loop = scf.ForOp(lb, inner_ub, step)
-            with ir.InsertionPoint(compare_loop.body):
-                next_idx = arith.AddIOp(compare_loop.induction_variable, step)
-
-                # Load current and next values
-                val_curr = memref.LoadOp(
-                    input_memref,
-                    [
-                        row_loop.induction_variable,
-                        compare_loop.induction_variable,
-                    ],
-                )
-                val_next = memref.LoadOp(
-                    input_memref, [row_loop.induction_variable, next_idx]
-                )
-
-                # Load indices
-                idx_curr = memref.LoadOp(
-                    indices_memref,
-                    [
-                        row_loop.induction_variable,
-                        compare_loop.induction_variable,
-                    ],
-                )
-                idx_next = memref.LoadOp(
-                    indices_memref, [row_loop.induction_variable, next_idx]
-                )
-
-                # Compare: for ascending, swap if curr > next
-                if str(mlir_dtype).startswith("f"):
+                def compare(compare_position, _):
+                    column = compare_position[0]
+                    following = arith.AddIOp(column, one).result
+                    lhs = (*position[:axis], column, *position[axis:])
+                    rhs = (*position[:axis], following, *position[axis:])
+                    lhs_value = memref.LoadOp(values, lhs).result
+                    rhs_value = memref.LoadOp(values, rhs).result
                     if descending:
-                        should_swap = arith.CmpFOp(
-                            arith.CmpFPredicate.OLT, val_curr, val_next
-                        )
+                        before, after = rhs_value, lhs_value
                     else:
-                        should_swap = arith.CmpFOp(
-                            arith.CmpFPredicate.OGT, val_curr, val_next
-                        )
-                else:
-                    if descending:
-                        should_swap = arith.CmpIOp(
-                            arith.CmpIPredicate.slt, val_curr, val_next
-                        )
-                    else:
-                        should_swap = arith.CmpIOp(
-                            arith.CmpIPredicate.sgt, val_curr, val_next
-                        )
+                        before, after = lhs_value, rhs_value
+                    should_swap = _sort_out_of_order(before, after, dtype)
+                    swap = scf.IfOp(should_swap, has_else=False)
+                    with ir.InsertionPoint(swap.then_block):
+                        lhs_index = memref.LoadOp(indices, lhs).result
+                        rhs_index = memref.LoadOp(indices, rhs).result
+                        memref.StoreOp(rhs_value, values, lhs)
+                        memref.StoreOp(lhs_value, values, rhs)
+                        memref.StoreOp(rhs_index, indices, lhs)
+                        memref.StoreOp(lhs_index, indices, rhs)
+                        scf.YieldOp([])
+                    return []
 
-                # Conditional swap using scf.if
-                if_op = scf.IfOp(should_swap, has_else=False)
-                with ir.InsertionPoint(if_op.then_block):
-                    # Swap values
-                    memref.StoreOp(
-                        val_next,
-                        input_memref,
-                        [
-                            row_loop.induction_variable,
-                            compare_loop.induction_variable,
-                        ],
-                    )
-                    memref.StoreOp(
-                        val_curr,
-                        input_memref,
-                        [row_loop.induction_variable, next_idx],
-                    )
-                    # Swap indices
-                    memref.StoreOp(
-                        idx_next,
-                        indices_memref,
-                        [
-                            row_loop.induction_variable,
-                            compare_loop.induction_variable,
-                        ],
-                    )
-                    memref.StoreOp(
-                        idx_curr,
-                        indices_memref,
-                        [row_loop.induction_variable, next_idx],
-                    )
-                    scf.YieldOp([])
+                return _loops([(zero, limit, one)], [], compare)
 
-                scf.YieldOp(compare_loop.inner_iter_args)
-            scf.YieldOp(pass_loop.inner_iter_args)
-        scf.YieldOp(row_loop.inner_iter_args)
+            return _loops([(zero, passes, one)], [], single_pass)
 
-    # Convert back to tensors
-    values = bufferization.ToTensorOp(
-        output_tensor_type, input_memref, restrict=True
-    )
-    indices = bufferization.ToTensorOp(
-        indices_tensor_type, indices_memref, restrict=True
+        outer_shape = shape[:axis] + shape[axis + 1 :]
+        _loops(
+            [(zero, _index(size), one) for size in outer_shape], [], sort_line
+        )
+
+    return (
+        bufferization.ToTensorOp(value_type, values, restrict=True).result,
+        bufferization.ToTensorOp(
+            ir.RankedTensorType.get(shape, i64), indices, restrict=True
+        ).result,
     )
 
-    return (values.result, indices.result)
+
+def _sort_out_of_order(lhs, rhs, dtype):
+    if _is_float_type(dtype):
+        return _cmp_should_swap(lhs, rhs, dtype, nan_last=True)
+    if isinstance(dtype, ir.IntegerType):
+        if dtype.is_unsigned:
+            signless = ir.IntegerType.get_signless(dtype.width)
+            lhs = _integer_sign_cast(lhs, signless)
+            rhs = _integer_sign_cast(rhs, signless)
+        predicate = (
+            arith.CmpIPredicate.ugt
+            if dtype.is_unsigned or dtype.width == 1
+            else arith.CmpIPredicate.sgt
+        )
+        return arith.CmpIOp(predicate, lhs, rhs).result
+    raise NotImplementedError("sort supports real numeric and bool tensors")
 
 
 def tensor_constant_op(
@@ -4681,10 +4975,24 @@ def tensor_constant_op(
     dtype = node.tensor_meta["dtype"]
     mlir_dtype = mlir_element_type_get(dtype)
     output_shape = list(node.tensor_meta["shape"])
+    if 0 in output_shape and all(dim >= 0 for dim in output_shape):
+        return tensor.EmptyOp(output_shape, mlir_dtype)
     tensor_type = ir.RankedTensorType.get(output_shape, mlir_dtype)
     value = node.args[0]
-    element = mlir_element_attr_get(dtype, value)
-    attr = ir.DenseElementsAttr.get_splat(tensor_type, element)
+    if isinstance(value, numpy.ndarray):
+        if dtype in (TensorDType.BFloat16, TensorDType.Bool):
+            elements = [
+                mlir_element_attr_get(dtype, item)
+                for item in value.reshape(-1).tolist()
+            ]
+            attr = ir.DenseElementsAttr.get(elements, type=tensor_type)
+        else:
+            attr = ir.DenseElementsAttr.get(
+                numpy.ascontiguousarray(value), type=tensor_type
+            )
+    else:
+        element = mlir_element_attr_get(dtype, value)
+        attr = ir.DenseElementsAttr.get_splat(tensor_type, element)
     op = arith.ConstantOp(tensor_type, attr)
     return op
 
@@ -4984,7 +5292,7 @@ def as_strided_op(
     for i in output_shape:
         output_size *= i
 
-    if output_size == 0:
+    if output_size == 0 and all(size >= 0 for size in output_shape):
         return tensor.EmptyOp(output_shape, element_type)
 
     if input_size == output_size:
@@ -5506,241 +5814,240 @@ def scatter_reduce_op(
     node: ScatterReduceOp,
     symbol_table: dict[tuple[str, int], ir.Operation],
 ):
-    """
-    Converts a Buddy ScatterReduceOp operation to an MLIR operation.
+    """Accumulate ATen scatter and index reductions into a new tensor."""
+    from buddy_mlir.dialects import cf
 
-    Implements aten.scatter_reduce: self.scatter_reduce_(dim, index, src, reduce)
-    Scatters values from src tensor into self tensor with a reduction operation
-    applied at positions specified by index along the specified dimension.
+    from ._pool_conv_backward import _index, _loops
 
-    Supported reduce operations:
-        - "sum": self[idx] += src
-        - "prod": self[idx] *= src
-        - "mean": self[idx] = mean of scattered values
-        - "amax": self[idx] = max(self[idx], src)
-        - "amin": self[idx] = min(self[idx], src)
-
-    Parameters:
-        node (ScatterReduceOp): The Buddy ScatterReduceOp node containing:
-            - args[0]: input tensor (self)
-            - args[1]: dim (int) - the axis along which to scatter
-            - args[2]: index tensor
-            - args[3]: src tensor
-            - args[4]: reduce (str) - reduction operation type
-            - args[5]: include_self (bool) - whether to include self in reduction
-        symbol_table (dict): A dictionary mapping tensor names to their corresponding MLIR operations.
-
-    Returns:
-        op: An MLIR operation representing the scatter_reduce result.
-    """
-    # Get input tensors
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    if input_tensor is None:
-        return
-    dim = int(node.args[1])
-    index_tensor = symbol_table.get((str(node.args[2]), 0))
-    src_tensor = symbol_table.get((str(node.args[3]), 0))
-    src_scalar = None
-    if src_tensor is None:
-        src_arg = node.args[3]
-        if isinstance(src_arg, (int, float)):
-            src_scalar = src_arg
-        else:
-            return
-    reduce_op = (
-        str(node.args[4])
-        if len(node.args) > 4
-        else node.kwargs.get("reduce", "sum")
-    )
+    source_name = getattr(node, "_torch_op", "")
+    index_reduce = source_name.startswith(("index_reduce.", "index_reduce_."))
+    self_value = symbol_table[(str(node.args[0]), 0)]
+    index = symbol_table[(str(node.args[2]), 0)]
+    source_arg = node.args[3]
+    source = symbol_table.get((str(source_arg), 0))
+    reduction = node.args[4] if len(node.args) > 4 else node.kwargs["reduce"]
     include_self = (
-        bool(node.args[5])
+        node.args[5]
         if len(node.args) > 5
-        else bool(node.kwargs.get("include_self", True))
+        else node.kwargs.get("include_self", True)
     )
+    reduction = {"add": "sum", "multiply": "prod"}.get(reduction, reduction)
 
-    if index_tensor is None:
-        return
-
-    output_shape = list(node.tensor_meta["shape"])
-    dtype = node.tensor_meta["dtype"]
-    mlir_dtype = mlir_element_type_get(dtype)
-    tensor_rank = len(output_shape)
-
-    # Handle negative dimension
-    if dim < 0:
-        dim += tensor_rank
-
-    # Get shapes
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-    index_shape = list(ir.RankedTensorType(index_tensor.type).shape)
-    src_shape = (
-        list(ir.RankedTensorType(src_tensor.type).shape)
-        if src_tensor is not None
+    result_type = ir.RankedTensorType(self_value.type)
+    shape = list(result_type.shape)
+    index_shape = list(ir.RankedTensorType(index.type).shape)
+    source_shape = (
+        list(ir.RankedTensorType(source.type).shape)
+        if source is not None
         else []
     )
+    extent = shape or [1]
+    dim = int(node.args[1])
+    if not -len(extent) <= dim < len(extent):
+        raise ValueError("scatter reduction dimension is out of range")
+    dim %= len(extent)
+    if any(size < 0 for size in (*shape, *index_shape, *source_shape)):
+        raise NotImplementedError("scatter reduction requires static shapes")
 
-    # Convert tensors to memrefs for in-place operations
-    input_memref_type = ir.MemRefType.get(
-        input_shape, ir.RankedTensorType(input_tensor.type).element_type
-    )
-    input_memref = bufferization.ToBufferOp(input_memref_type, input_tensor)
-
-    index_memref_type = ir.MemRefType.get(
-        index_shape, ir.RankedTensorType(index_tensor.type).element_type
-    )
-    index_memref = bufferization.ToBufferOp(index_memref_type, index_tensor)
-
-    if src_tensor is not None:
-        src_memref_type = ir.MemRefType.get(
-            src_shape, ir.RankedTensorType(src_tensor.type).element_type
-        )
-        src_memref = bufferization.ToBufferOp(src_memref_type, src_tensor)
+    if index_reduce:
+        if (
+            source is None
+            or len(index_shape) != 1
+            or len(source_shape) != len(shape)
+            or not shape
+            or source_shape[dim] != index_shape[0]
+            or any(
+                left != right
+                for axis, (left, right) in enumerate(zip(shape, source_shape))
+                if axis != dim
+            )
+        ):
+            raise ValueError("invalid index_reduce tensor shapes")
+        iteration_shape = source_shape
     else:
-        src_memref = None
+        iteration_shape = index_shape or [1]
+        if len(iteration_shape) != len(extent) or any(
+            size > extent[axis]
+            for axis, size in enumerate(iteration_shape)
+            if axis != dim
+        ):
+            raise ValueError("invalid scatter index shape")
+        if source is not None:
+            source_extent = source_shape or [1]
+            if len(source_extent) != len(extent) or any(
+                i > size for i, size in zip(iteration_shape, source_extent)
+            ):
+                raise ValueError("scatter index shape exceeds its source")
+    if 0 in iteration_shape:
+        return bufferization.AllocTensorOp(
+            result_type, [], copy=self_value
+        ).result
 
-    # Create loop bounds
-    lb = arith.ConstantOp(ir.IndexType.get(), 0)
-    step = arith.ConstantOp(ir.IndexType.get(), 1)
-    ubs = [arith.ConstantOp(ir.IndexType.get(), s) for s in index_shape]
+    element = result_type.element_type
+    kind = str(element)
+    reduced_precision = kind in {"f16", "bf16"}
+    floating = kind in {"f32", "f64"} or reduced_precision
+    accumulator = ir.F32Type.get() if reduced_precision else element
+    state_element = element if index_reduce else accumulator
+    signed = kind in {"i8", "i16", "i32", "i64"}
+    boolean = kind == "i1"
+    if not (floating or signed or boolean):
+        raise NotImplementedError(
+            f"scatter reduction does not support {element}"
+        )
+    if reduction == "mean" and kind not in {"f32", "f64", "i32", "i64"}:
+        raise NotImplementedError(f"scatter mean does not support {element}")
+    if reduction not in {"sum", "prod", "mean", "amax", "amin"}:
+        raise ValueError(f"unknown scatter reduction {reduction!r}")
 
-    # Determine if we're working with integers or floats
-    is_float = str(mlir_dtype).startswith("f")
-    if src_scalar is not None:
-        if is_float:
-            src_const = arith.ConstantOp(mlir_dtype, float(src_scalar)).result
-        else:
-            src_const = arith.ConstantOp(mlir_dtype, int(src_scalar)).result
+    def constant(value, dtype):
+        attr = (
+            ir.FloatAttr.get(dtype, float(value))
+            if floating
+            else ir.IntegerAttr.get(dtype, int(value))
+        )
+        return arith.ConstantOp(dtype, attr).result
 
-    # Generate nested loops over all dimensions of the index/src tensor
-    def create_nested_loops(depth, indices):
-        """Recursively create nested loops and perform scatter_reduce at innermost level."""
-        if depth == tensor_rank:
-            # At the innermost level, perform the scatter_reduce operation
-            # Load the index value
-            idx_val = memref.LoadOp(index_memref, indices)
-            # Cast to index type
-            scatter_idx = arith.IndexCastOp(ir.IndexType.get(), idx_val)
-            # Load the source value
-            if src_memref is not None:
-                src_val = memref.LoadOp(src_memref, indices).result
-            else:
-                src_val = src_const
-            # Build the load/store indices: replace indices[dim] with scatter_idx
-            target_indices = list(indices)
-            target_indices[dim] = scatter_idx
-            # Load the current value at target position
-            curr_val = memref.LoadOp(input_memref, target_indices).result
-
-            # Apply the reduction operation
-            if reduce_op == "sum":
-                if is_float:
-                    new_val = arith.AddFOp(curr_val, src_val)
-                else:
-                    new_val = arith.AddIOp(curr_val, src_val)
-            elif reduce_op == "prod":
-                if is_float:
-                    new_val = arith.MulFOp(curr_val, src_val)
-                else:
-                    new_val = arith.MulIOp(curr_val, src_val)
-            elif reduce_op == "amax":
-                if is_float:
-                    new_val = arith.MaximumFOp(curr_val, src_val)
-                else:
-                    new_val = arith.MaxSIOp(curr_val, src_val)
-            elif reduce_op == "amin":
-                if is_float:
-                    new_val = arith.MinimumFOp(curr_val, src_val)
-                else:
-                    new_val = arith.MinSIOp(curr_val, src_val)
-            else:
-                # Default to sum for unsupported operations
-                if is_float:
-                    new_val = arith.AddFOp(curr_val, src_val)
-                else:
-                    new_val = arith.AddIOp(curr_val, src_val)
-
-            # Store the result
-            memref.StoreOp(new_val, input_memref, target_indices)
-        else:
-            # Create a loop for the current dimension
-            loop = scf.ForOp(lb, ubs[depth], step)
-            with ir.InsertionPoint(loop.body):
-                new_indices = indices + [loop.induction_variable]
-                create_nested_loops(depth + 1, new_indices)
-                scf.YieldOp(loop.inner_iter_args)
-
-    if len(index_shape) == tensor_rank:
-        create_nested_loops(0, [])
-    elif (
-        src_tensor is not None
-        and len(index_shape) == 1
-        and len(src_shape) == tensor_rank
-    ):
-        if index_shape[0] != src_shape[dim]:
+    if source is None:
+        if not isinstance(source_arg, (bool, int, float)):
             raise NotImplementedError(
-                "index_reduce expects index length to match src dim size"
+                "scatter reduction requires a static scalar"
+            )
+        source_scalar = constant(
+            bool(source_arg) if boolean else source_arg, element
+        )
+
+    if reduction in {"sum", "mean"}:
+        combine = arith.AddFOp if floating else arith.AddIOp
+        if boolean:
+            combine = arith.OrIOp
+        identity = 0
+    elif reduction == "prod":
+        combine = arith.MulFOp if floating else arith.MulIOp
+        if boolean:
+            combine = arith.AndIOp
+        identity = 1
+    else:
+        maximum = reduction == "amax"
+        if floating:
+            predicate = (
+                arith.CmpFPredicate.UGT if maximum else arith.CmpFPredicate.ULT
             )
 
-        ubs_src = [arith.ConstantOp(ir.IndexType.get(), s) for s in src_shape]
-        indices = [None] * tensor_rank
+            def combine(lhs, rhs):
+                replaces = arith.CmpFOp(predicate, rhs, lhs).result
+                lhs_is_number = arith.CmpFOp(
+                    arith.CmpFPredicate.ORD, lhs, lhs
+                ).result
+                rhs_is_nan = arith.CmpFOp(
+                    arith.CmpFPredicate.UNO, rhs, rhs
+                ).result
+                replaces = arith.OrIOp(
+                    arith.AndIOp(replaces, lhs_is_number).result, rhs_is_nan
+                ).result
+                return arith.SelectOp(replaces, rhs, lhs)
 
-        def create_src_loops(depth):
-            if depth == tensor_rank:
-                idx_val = memref.LoadOp(index_memref, [indices[dim]]).result
-                scatter_idx = arith.IndexCastOp(ir.IndexType.get(), idx_val)
-                src_val = memref.LoadOp(src_memref, indices).result
-                target_indices = list(indices)
-                target_indices[dim] = scatter_idx
-                curr_val = memref.LoadOp(input_memref, target_indices).result
+            identity = float("-inf") if maximum else float("inf")
+        elif boolean:
+            combine = arith.OrIOp if maximum else arith.AndIOp
+            identity = int(not maximum)
+        else:
+            combine = arith.MaxSIOp if maximum else arith.MinSIOp
+            half_range = 1 << (ir.IntegerType(element).width - 1)
+            identity = -half_range if maximum else half_range - 1
 
-                if reduce_op == "sum":
-                    if is_float:
-                        new_val = arith.AddFOp(curr_val, src_val)
-                    else:
-                        new_val = arith.AddIOp(curr_val, src_val)
-                elif reduce_op == "prod":
-                    if is_float:
-                        new_val = arith.MulFOp(curr_val, src_val)
-                    else:
-                        new_val = arith.MulIOp(curr_val, src_val)
-                elif reduce_op == "amax":
-                    if is_float:
-                        new_val = arith.MaximumFOp(curr_val, src_val)
-                    else:
-                        new_val = arith.MaxSIOp(curr_val, src_val)
-                elif reduce_op == "amin":
-                    if is_float:
-                        new_val = arith.MinimumFOp(curr_val, src_val)
-                    else:
-                        new_val = arith.MinSIOp(curr_val, src_val)
-                else:
-                    if is_float:
-                        new_val = arith.AddFOp(curr_val, src_val)
-                    else:
-                        new_val = arith.AddIOp(curr_val, src_val)
-
-                memref.StoreOp(new_val, input_memref, target_indices)
-                return
-
-            loop = scf.ForOp(lb, ubs_src[depth], step)
-            with ir.InsertionPoint(loop.body):
-                indices[depth] = loop.induction_variable
-                create_src_loops(depth + 1)
-                scf.YieldOp(loop.inner_iter_args)
-
-        create_src_loops(0)
+    zero, one = _index(0), _index(1)
+    dimension_size = _index(extent[dim])
+    # Keep functional scatter independent even if one-shot bufferization
+    # would otherwise update the caller's input in place.
+    if state_element == element:
+        initial = bufferization.AllocTensorOp(
+            result_type, [], copy=self_value
+        ).result
     else:
-        raise NotImplementedError(
-            "scatter_reduce requires index rank to match tensor rank"
-        )
+        # CPU scatter accumulates in float32 before narrowing the result.
+        initial = _cast_copy_tensor(self_value, shape, state_element)
+    state = [initial]
+    if not include_self or reduction == "mean":
+        index_type = ir.IndexType.get()
+        count_type = ir.RankedTensorType.get(shape, index_type)
+        count_value = ir.IntegerAttr.get(index_type, int(include_self))
+        count_attr = ir.DenseElementsAttr.get_splat(count_type, count_value)
+        state.append(arith.ConstantOp(count_type, count_attr).result)
+    if not include_self:
+        initial_element = constant(identity, state_element)
 
-    # Convert back to tensor
-    output_tensor_type = ir.RankedTensorType.get(output_shape, mlir_dtype)
-    op = bufferization.ToTensorOp(
-        output_tensor_type, input_memref, restrict=True
-    )
+    def accumulate(coords, inner_state):
+        result = inner_state[0]
+        if index_reduce:
+            index_coords = [coords[dim]]
+        else:
+            index_coords = coords if index_shape else ()
+        target = arith.IndexCastOp(
+            ir.IndexType.get(), tensor.ExtractOp(index, index_coords).result
+        ).result
+        # Unsigned comparison rejects negative offsets and offsets past the end.
+        valid = arith.CmpIOp(
+            arith.CmpIPredicate.ult, target, dimension_size
+        ).result
+        cf.AssertOp(valid, "scatter reduction index out of bounds")
+        target_coords = list(coords) if shape else []
+        if shape:
+            target_coords[dim] = target
+        current = tensor.ExtractOp(result, target_coords).result
+        if len(inner_state) > 1:
+            counts = inner_state[1]
+            count = tensor.ExtractOp(counts, target_coords).result
+            first = arith.CmpIOp(arith.CmpIPredicate.eq, count, zero).result
+            if not include_self:
+                current = arith.SelectOp(first, initial_element, current).result
+        if source is None:
+            value = source_scalar
+        else:
+            value = tensor.ExtractOp(
+                source, coords if source_shape else ()
+            ).result
+        current = _cast_copy_scalar(current, accumulator)
+        value = _cast_copy_scalar(value, accumulator)
+        updated = combine(current, value).result
+        # Index reduction stores after each update, so its rounding point
+        # differs from scatter's widened accumulation.
+        updated = _cast_copy_scalar(updated, state_element)
+        output = [tensor.InsertOp(updated, result, target_coords).result]
+        if len(inner_state) > 1:
+            incremented = arith.AddIOp(count, one).result
+            output.append(
+                tensor.InsertOp(incremented, counts, target_coords).result
+            )
+        return output
 
-    return op
+    bounds = [(zero, _index(size), one) for size in iteration_shape]
+    computed = _loops(bounds, state, accumulate)
+    if reduction != "mean":
+        if state_element != element:
+            return _cast_copy_tensor(computed[0], shape, element)
+        return computed[0]
+
+    result, counts = computed
+
+    def average(coords, inner_state):
+        current = tensor.ExtractOp(result, coords).result
+        count = tensor.ExtractOp(counts, coords).result
+        untouched = arith.CmpIOp(arith.CmpIPredicate.eq, count, zero).result
+        divisor = arith.SelectOp(untouched, one, count).result
+        if floating:
+            value = arith.IndexCastOp(
+                ir.IntegerType.get_signless(64), divisor
+            ).result
+            value = arith.SIToFPOp(element, value).result
+            quotient = arith.DivFOp(current, value).result
+        else:
+            value = arith.IndexCastOp(element, divisor).result
+            quotient = arith.FloorDivSIOp(current, value).result
+        return [tensor.InsertOp(quotient, inner_state[0], coords).result]
+
+    bounds = [(zero, _index(size), one) for size in shape]
+    return _loops(bounds, [result], average)[0]
 
 
 def _normalize_pool_param(value, dim: int, default):
@@ -8795,9 +9102,9 @@ def searchsorted_op(
             mid_val = memref.LoadOp(sorted_memref, [mid]).result
             if is_float:
                 pred = (
-                    arith.CmpFPredicate.OLE
+                    arith.CmpFPredicate.ULE
                     if right
-                    else arith.CmpFPredicate.OLT
+                    else arith.CmpFPredicate.ULT
                 )
                 cmp = arith.CmpFOp(pred, mid_val, val).result
             else:
@@ -8860,61 +9167,58 @@ def pdist_forward_op(
     node: PdistForwardOp,
     symbol_table: dict[tuple[str, int], ir.Operation],
 ):
-    """Return the p-norm for each pair of rows in upper-triangular order."""
-    source = symbol_table[(str(node.args[0]), 0)]
-    ty = ir.RankedTensorType(source.type)
-    rows, columns = ty.shape
-    dtype = ty.element_type
-    p = node.args[1] if len(node.args) > 1 else 2.0
-    output = tensor.EmptyOp([rows * (rows - 1) // 2], dtype).result
-    zero = arith.ConstantOp(dtype, 0.0).result
-    first, step = _index(0), _index(1)
+    """Lower the CPU p-distance without temporary MemRef allocations."""
+    from ._distance import lower_pdist_forward
 
-    def row(indices, state):
-        (i,) = indices
+    return lower_pdist_forward(node, symbol_table)
 
-        def pair(indices, state):
-            (j,) = indices
 
-            def accumulate(indices, acc):
-                (k,) = indices
-                a = tensor.ExtractOp(source, [i, k]).result
-                b = tensor.ExtractOp(source, [j, k]).result
-                diff = math.AbsFOp(arith.SubFOp(a, b).result).result
-                if p == float("inf"):
-                    return [arith.MaximumFOp(acc[0], diff).result]
-                if p == 0:
-                    nonzero = arith.CmpFOp(
-                        arith.CmpFPredicate.UNE, diff, zero
-                    ).result
-                    term = arith.UIToFPOp(dtype, nonzero).result
-                elif p == 2:
-                    term = arith.MulFOp(diff, diff).result
-                elif p == 1:
-                    term = diff
-                else:
-                    term = math.PowFOp(
-                        diff, arith.ConstantOp(dtype, float(p)).result
-                    ).result
-                return [arith.AddFOp(acc[0], term).result]
+def hash_tensor_op(node: HashTensorOp, symbol_table):
+    from ._hash_tensor import hash_tensor
 
-            (value,) = _loops(
-                [(first, _index(columns), step)], [zero], accumulate
-            )
-            if p == 2:
-                value = math.SqrtOp(value).result
-            elif p not in (0, 1, float("inf")):
-                value = math.PowFOp(
-                    value, arith.ConstantOp(dtype, 1 / p).result
-                ).result
-            updated = tensor.InsertOp(value, state[0], [state[1]]).result
-            return [updated, arith.AddIOp(state[1], step).result]
+    return hash_tensor(node, symbol_table)
 
-        return _loops(
-            [(arith.AddIOp(i, step).result, _index(rows), step)], state, pair
-        )
 
-    return _loops([(first, _index(rows), step)], [output, first], row)[0]
+def histogram_linspace_op(node: HistogramLinspaceOp, symbol_table):
+    """Lower the CPU linspace calculation that determines histogram bin IDs."""
+    left, right = (
+        tensor.ExtractOp(symbol_table[(str(arg), 0)], []).result
+        for arg in node.args[:2]
+    )
+    bins = node.args[2]
+    dtype = left.type
+    denominator = arith.ConstantOp(dtype, ir.FloatAttr.get(dtype, bins)).result
+    # A reciprocal multiplied into the range can round differently from this
+    # division. A one-ULP edge change can put a real sample in a different bin.
+    step = arith.DivFOp(arith.SubFOp(right, left).result, denominator).result
+    negative_step = arith.NegFOp(step).result
+    output = tensor.EmptyOp([bins + 1], dtype).result
+    mapping = ir.AffineMapAttr.get(ir.AffineMap.get_identity(1))
+    generate = linalg.GenericOp(
+        [output.type],
+        [],
+        [output],
+        ir.ArrayAttr.get([mapping]),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")]
+        ),
+    )
+    body = ir.Block.create_at_start(generate.region, [dtype])
+    with ir.InsertionPoint(body):
+        i64 = ir.IntegerType.get_signless(64)
+        index = arith.IndexCastOp(i64, linalg.IndexOp(0).result).result
+        middle = arith.ConstantOp(i64, (bins + 1) // 2).result
+        count = arith.ConstantOp(i64, bins).result
+        first = arith.CmpIOp(arith.CmpIPredicate.slt, index, middle).result
+        reverse = arith.SubIOp(count, index).result
+        front = math.FmaOp(
+            step, arith.SIToFPOp(dtype, index).result, left
+        ).result
+        back = math.FmaOp(
+            negative_step, arith.SIToFPOp(dtype, reverse).result, right
+        ).result
+        linalg.YieldOp([arith.SelectOp(first, front, back).result])
+    return generate.result
 
 
 def fft_r2c_op(
@@ -11197,11 +11501,10 @@ def masked_select_op(
     mask_type = ir.RankedTensorType(mask_tensor.type)
     input_shape = list(input_type.shape)
     mask_shape = list(mask_type.shape)
-    if input_shape != mask_shape:
-        raise NotImplementedError("masked_select requires same-shaped inputs")
-    if any(dim_size < 0 for dim_size in input_shape):
+    if any(dim_size < 0 for dim_size in input_shape + mask_shape):
         raise NotImplementedError("masked_select requires static input shapes")
 
+    broadcast_shape = numpy.broadcast_shapes(input_shape, mask_shape)
     input_dtype = input_type.element_type
     mask_dtype = mask_type.element_type
     index_type = ir.IndexType.get()
@@ -11224,18 +11527,25 @@ def masked_select_op(
         return arith.CmpIOp(arith.CmpIPredicate.ne, v, zero).result
 
     bounds = [
-        arith.ConstantOp(index_type, int(dim_size)).result
-        for dim_size in input_shape
+        arith.ConstantOp(index_type, dim_size).result
+        for dim_size in broadcast_shape
     ]
+
+    def _indices(shape):
+        start = len(broadcast_shape) - len(shape)
+        return [
+            c0.result if size == 1 else idx_values[start + axis]
+            for axis, size in enumerate(shape)
+        ]
 
     # Pass 1: count selected elements.
     counter_memref = memref.AllocOp(ir.MemRefType.get([1], index_type), [], [])
     memref.StoreOp(c0.result, counter_memref, [c0.result])
-    idx_values = [None] * len(input_shape)
+    idx_values = [None] * len(broadcast_shape)
 
     def _count_loops(depth: int):
-        if depth == len(input_shape):
-            m = memref.LoadOp(mask_memref, idx_values).result
+        if depth == len(broadcast_shape):
+            m = memref.LoadOp(mask_memref, _indices(mask_shape)).result
             if_op = scf.IfOp(_mask_pred(m), has_else=False)
             with ir.InsertionPoint(if_op.then_block):
                 count = memref.LoadOp(counter_memref, [c0.result]).result
@@ -11265,12 +11575,12 @@ def masked_select_op(
     memref.StoreOp(c0.result, out_counter_memref, [c0.result])
 
     def _fill_loops(depth: int):
-        if depth == len(input_shape):
-            m = memref.LoadOp(mask_memref, idx_values).result
+        if depth == len(broadcast_shape):
+            m = memref.LoadOp(mask_memref, _indices(mask_shape)).result
             if_op = scf.IfOp(_mask_pred(m), has_else=False)
             with ir.InsertionPoint(if_op.then_block):
                 out_pos = memref.LoadOp(out_counter_memref, [c0.result]).result
-                v = memref.LoadOp(input_memref, idx_values).result
+                v = memref.LoadOp(input_memref, _indices(input_shape)).result
                 memref.StoreOp(v, output_memref.result, [out_pos])
                 new_pos = arith.AddIOp(out_pos, c1.result).result
                 memref.StoreOp(new_pos, out_counter_memref, [c0.result])
@@ -12681,6 +12991,7 @@ ops_registry = {
     "MaskedFillOp": masked_fill_op,
     "SliceOp": slice_op,
     "ExpandOp": expand_op,
+    "LdexpOp": ldexp_op,
     "ToCopyOp": to_copy_op,
     "RsubOp": rsub_op,
     "PowOp": pow_op,
@@ -12764,6 +13075,8 @@ ops_registry = {
     "GridSampler3dOp": _exact_grid_sampler_3d_op,
     "GridSampler2dBackwardOp": grid_sampler_2d_backward_op,
     "GridSampler3dBackwardOp": grid_sampler_3d_backward_op,
+    "HashTensorOp": hash_tensor_op,
+    "HistogramLinspaceOp": histogram_linspace_op,
     "HistcOp": histc_op,
     "NonzeroOp": nonzero_op,
     "NonzeroStaticOp": nonzero_static_op,

@@ -3714,3 +3714,67 @@ class GridSampler3dBackwardOp(Op):
     def __init__(self) -> None:
         super().__init__()
         self._op_type = OpType.Unfusable
+
+
+class RuntimeAssertOp(Op):
+    """Require a singleton tensor to hold a nonzero value."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class RangeOp(Op):
+    """Inclusive ATen range factory."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
+class RangeLogspaceOp(Op):
+    """Exact logspace lowering using integer exponent steps."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.PlaceholderType
+
+
+class LdexpOp(Op):
+    """Multiply a tensor by two raised to the exponent tensor."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.BroadcastType
+
+
+class HashTensorOp(Op):
+    """Unsigned XOR reduction of converted tensor bits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class HistogramLinspaceOp(Op):
+    """Generate rounded, equally spaced histogram bin edges."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class CdistBackwardOp(Op):
+    """Gradient with respect to expanded X1 using cached cross distances."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class PdistBackwardOp(Op):
+    """Gradient of the upper-triangle pair-distance result."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
