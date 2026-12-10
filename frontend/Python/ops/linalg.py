@@ -40,6 +40,30 @@ from buddy_mlir.dialects import (
 
 from ..graph import *
 from ..graph.graph import TensorDType
+from ._antialias_backward import upsample_antialias2d_backward
+from ._antialias_upsample import upsample_antialias2d
+from ._grid_sampler import (
+    grid_sampler_2d_backward_op,
+    grid_sampler_3d_backward_op,
+)
+from ._grid_sampler import (
+    grid_sampler_2d_op as _exact_grid_sampler_2d_op,
+)
+from ._grid_sampler import (
+    grid_sampler_3d_op as _exact_grid_sampler_3d_op,
+)
+from ._inter_area import upsample_inter_area2d
+from ._interpolation_backward import upsample_interpolation_backward
+from ._nearest_backward import upsample_nearest_backward
+from ._padding_backward import padding_backward
+from ._pool_conv_backward import (
+    adaptive_avg_pool_backward,
+    adaptive_max_pool_op,
+    avg_pool2d_backward,
+    avg_pool3d_backward,
+    fractional_max_pool_op,
+    indexed_max_pool_backward,
+)
 from ._sym_metadata import (
     sym_is_contiguous_op,
     sym_numel_op,
@@ -9701,7 +9725,7 @@ def view_as_complex_op(
     node: ViewAsComplexOp,
     symbol_table: dict[tuple[str, int], ir.Operation],
 ):
-    """Lower aten.view_as_complex by slicing trailing size-2 real/imag lanes."""
+    """Lower aten.view_as_complex by gathering trailing size-2 real/imag lanes."""
     input_tensor = symbol_table.get((str(node.args[0]), 0), node.args[0])
     input_type = ir.RankedTensorType(input_tensor.type)
     input_shape = list(input_type.shape)
@@ -9716,77 +9740,37 @@ def view_as_complex_op(
     if not isinstance(out_dtype, ir.ComplexType):
         raise NotImplementedError("view_as_complex requires complex output")
 
-    rank = len(input_shape)
-    offsets0 = [0] * rank
-    offsets1 = [0] * rank
-    offsets1[-1] = 1
-    sizes = list(input_shape)
-    sizes[-1] = 1
-    strides = [1] * rank
-
-    slice_type = ir.RankedTensorType.get(sizes, input_type.element_type)
-    offsets0_attr = ir._denseI64ArrayAttr(offsets0, None)
-    offsets1_attr = ir._denseI64ArrayAttr(offsets1, None)
-    sizes_attr = ir._denseI64ArrayAttr(sizes, None)
-    strides_attr = ir._denseI64ArrayAttr(strides, None)
-    re_slice = tensor.ExtractSliceOp(
-        slice_type,
-        input_tensor,
-        [],
-        [],
-        [],
-        offsets0_attr,
-        sizes_attr,
-        strides_attr,
-    ).result
-    im_slice = tensor.ExtractSliceOp(
-        slice_type,
-        input_tensor,
-        [],
-        [],
-        [],
-        offsets1_attr,
-        sizes_attr,
-        strides_attr,
-    ).result
-
-    base_shape_val = _const_shape_operand(base_shape)
-    re_tensor = tosa.ReshapeOp(re_slice, base_shape_val).result
-    im_tensor = tosa.ReshapeOp(im_slice, base_shape_val).result
-
-    out_init = tensor.EmptyOp(out_shape, out_dtype)
+    if 0 in out_shape:
+        return tensor.EmptyOp(out_shape, out_dtype).result
     out_type = ir.RankedTensorType.get(out_shape, out_dtype)
-    identity = _safe_get_permutation(list(range(len(out_shape))))
+    idx_type = ir.IndexType.get()
+    c0 = arith.ConstantOp(idx_type, 0).result
+    c1 = arith.ConstantOp(idx_type, 1).result
+    if not out_shape:
+        re_val = tensor.ExtractOp(input_tensor, [c0]).result
+        im_val = tensor.ExtractOp(input_tensor, [c1]).result
+        cplx = complex_dialect.CreateOp(out_dtype, re_val, im_val).result
+        return tensor.FromElementsOp(out_type, [cplx]).result
+    out_rank = len(out_shape)
+    init = tensor.EmptyOp(out_shape, out_dtype).result
+    out_map = ir.AffineMapAttr.get(_safe_get_permutation(list(range(out_rank))))
+    iter_types = ir.ArrayAttr.get(
+        [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * out_rank
+    )
     op = linalg.GenericOp(
-        [out_type],
-        [re_tensor, im_tensor],
-        [out_init],
-        ir.ArrayAttr.get(
-            [
-                ir.AffineMapAttr.get(identity),
-                ir.AffineMapAttr.get(identity),
-                ir.AffineMapAttr.get(identity),
-            ]
-        ),
-        ir.ArrayAttr.get(
-            [ir.Attribute.parse("#linalg.iterator_type<parallel>")]
-            * len(out_shape)
-        ),
+        [out_type], [], [init], ir.ArrayAttr.get([out_map]), iter_types
     )
-    block = ir.Block.create_at_start(
-        op.region,
-        [
-            input_type.element_type,
-            input_type.element_type,
-            out_dtype,
-        ],
-    )
-    cplx = complex_dialect.CreateOp(
-        out_dtype, block.arguments[0], block.arguments[1]
-    )
-    block.append(cplx)
-    block.append(linalg.YieldOp([cplx.result]))
-    return op.results[0]
+    blk = ir.Block.create_at_start(op.region, [out_dtype])
+    with ir.InsertionPoint(blk):
+        coords = [
+            linalg.IndexOp(ir._i64Attr(d, None)).result for d in range(out_rank)
+        ]
+        re_val = tensor.ExtractOp(input_tensor, coords + [c0]).result
+        im_val = tensor.ExtractOp(input_tensor, coords + [c1]).result
+        linalg.YieldOp(
+            [complex_dialect.CreateOp(out_dtype, re_val, im_val).result]
+        )
+    return op.result
 
 
 def histc_op(
@@ -12766,10 +12750,20 @@ ops_registry = {
     "MaxPool2dWithIndicesOp": max_pool2d_with_indices_op,
     "LowMemoryMaxPoolWithOffsetsOp": low_memory_max_pool_with_offsets_op,
     "LowMemoryMaxPoolOffsetsToIndicesOp": low_memory_max_pool_offsets_to_indices_op,
-    "FractionalMaxPool2dOp": fractional_max_pool2d_op,
+    "AdaptiveMaxPool2dOp": lambda node, st: adaptive_max_pool_op(node, st, 2),
+    "AdaptiveMaxPool3dOp": lambda node, st: adaptive_max_pool_op(node, st, 3),
+    "FractionalMaxPool2dOp": lambda node, st: fractional_max_pool_op(
+        node, st, 2
+    ),
+    "FractionalMaxPool3dOp": lambda node, st: fractional_max_pool_op(
+        node, st, 3
+    ),
     "MaxPool3dOp": max_pool3d_op,
     "AvgPool3dOp": avg_pool3d_op,
-    "GridSampler3dOp": grid_sampler_3d_op,
+    "GridSampler2dOp": _exact_grid_sampler_2d_op,
+    "GridSampler3dOp": _exact_grid_sampler_3d_op,
+    "GridSampler2dBackwardOp": grid_sampler_2d_backward_op,
+    "GridSampler3dBackwardOp": grid_sampler_3d_backward_op,
     "HistcOp": histc_op,
     "NonzeroOp": nonzero_op,
     "NonzeroStaticOp": nonzero_static_op,
@@ -12784,7 +12778,24 @@ ops_registry = {
     "TopkOp": topk_op,
     "ScatterAddOp": scatter_add_op,
     "EmbeddingDenseBackwardOp": embedding_dense_backward_op,
-    "MaxPool2dWithIndicesBackwardOp": max_pool2d_with_indices_backward_op,
+    "AdaptiveAvgPool2dBackwardOp": lambda node, st: adaptive_avg_pool_backward(
+        node, st, 2
+    ),
+    "AdaptiveAvgPool3dBackwardOp": lambda node, st: adaptive_avg_pool_backward(
+        node, st, 3
+    ),
+    "AvgPool2dBackwardOp": avg_pool2d_backward,
+    "AvgPool3dBackwardOp": avg_pool3d_backward,
+    "MaxPool2dWithIndicesBackwardOp": indexed_max_pool_backward,
+    "IndexedMaxPoolBackwardOp": indexed_max_pool_backward,
+    "PaddingBackwardOp": padding_backward,
+    "UpsampleAntialias2dOp": upsample_antialias2d,
+    "UpsampleAntialias2dBackwardOp": upsample_antialias2d_backward,
+    "UpsampleLanczos2dOp": upsample_antialias2d,
+    "UpsampleLanczos2dBackwardOp": upsample_antialias2d_backward,
+    "InterArea2dOp": upsample_inter_area2d,
+    "UpsampleInterpolatedBackwardOp": upsample_interpolation_backward,
+    "UpsampleNearestBackwardOp": upsample_nearest_backward,
     "PdistForwardOp": pdist_forward_op,
     "FftR2cOp": fft_r2c_op,
     "FftC2cOp": fft_r2c_op,

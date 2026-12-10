@@ -87,7 +87,15 @@ def upsample_inter_area2d(node, symbol_table):
     output = list(node.tensor_meta["shape"])
     if len(output) != 4 or output[:2] != shape[:2] or min(output[2:]) <= 0:
         raise ValueError("invalid area resize output shape")
-    supplied = [_argument(node, 2, "scales_h"), _argument(node, 3, "scales_w")]
+    if 0 in output:
+        return tensor.EmptyOp(output, dtype).result
+    if getattr(node, "_torch_op", "").endswith(".vec"):
+        supplied = list(_argument(node, 2, "scale_factors") or [None, None])
+    else:
+        supplied = [
+            _argument(node, 2, "scales_h"),
+            _argument(node, 3, "scales_w"),
+        ]
     scales = [
         new / old if value is None or value <= 0 else float(value)
         for old, new, value in zip(shape[2:], output[2:], supplied, strict=True)

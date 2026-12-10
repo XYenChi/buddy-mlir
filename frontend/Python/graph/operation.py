@@ -3618,3 +3618,99 @@ class FmaOp(Op):
     def __init__(self) -> None:
         super().__init__()
         self._op_type = OpType.ElementwiseType
+
+
+class AdaptiveMaxPool3dOp(Op):
+    """Adaptive 3D max pooling returning pooled values and flat indices."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class FractionalMaxPool3dOp(Op):
+    """Fractional 3D max pooling using explicit runtime random samples."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class AdaptiveAvgPool3dBackwardOp(Op):
+    """Backward pass for 3D adaptive average pooling."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class AvgPool3dBackwardOp(Op):
+    """Backward pass for 3D average pooling."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class IndexedMaxPoolBackwardOp(Op):
+    """Backward scatter-add pass for indexed 2D/3D max pooling operators."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class PaddingBackwardOp(Op):
+    """Backward pass for 1D/2D/3D reflection and replication padding."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class UpsampleAntialias2dOp(Op):
+    """Antialiased 2D bilinear, bicubic, and Lanczos-3 interpolation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class UpsampleAntialias2dBackwardOp(Op):
+    """Input gradient for antialiased 2D bilinear, bicubic, and Lanczos-3."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class UpsampleInterpolatedBackwardOp(Op):
+    """Input gradient for 1D linear, 2D bilinear/bicubic, and 3D trilinear."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class UpsampleNearestBackwardOp(Op):
+    """Input gradient for 1D/2D/3D nearest and nearest-exact upsampling."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class GridSampler2dBackwardOp(Op):
+    """Input and grid gradients for 2D grid_sampler."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable
+
+
+class GridSampler3dBackwardOp(Op):
+    """Input and grid gradients for 3D grid_sampler."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.Unfusable

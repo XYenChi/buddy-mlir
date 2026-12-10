@@ -63,6 +63,7 @@ from .optimizer_decompositions import (
     optimizer_decompositions,
     prepare_optimizer_graph,
 )
+from .spatial_decompositions import merge_spatial_decompositions
 from .trace.config import TraceConfig as _TraceConfig
 
 EXTERNAL_CALL_TRANSFORM_GROUPS = {
@@ -90,6 +91,34 @@ def _foreach_mm(self, mat2):
             "_foreach_mm expects equally sized nonempty tensor lists"
         )
     return [torch.mm(left, right) for left, right in zip(self, mat2)]
+
+
+_PADDING_BACKWARD_LAYOUT_TARGETS = tuple(
+    op
+    for op in (
+        getattr(
+            getattr(torch.ops.aten, "reflection_pad2d_backward", None),
+            "default",
+            None,
+        ),
+        getattr(
+            getattr(torch.ops.aten, "reflection_pad3d_backward", None),
+            "default",
+            None,
+        ),
+        getattr(
+            getattr(torch.ops.aten, "replication_pad2d_backward", None),
+            "default",
+            None,
+        ),
+        getattr(
+            getattr(torch.ops.aten, "replication_pad3d_backward", None),
+            "default",
+            None,
+        ),
+    )
+    if op is not None
+)
 
 
 _SYM_METADATA_TARGETS = tuple(
@@ -294,8 +323,8 @@ class DynamoCompiler:
         if primary_registry is None:
             primary_registry = {}
         self._func_name = func_name
-        self._aot_autograd_decomposition = dict(
-            aot_autograd_decomposition or {}
+        self._aot_autograd_decomposition = merge_spatial_decompositions(
+            aot_autograd_decomposition
         )
         masked_put = getattr(
             torch.ops.aten, "_unsafe_masked_index_put_accumulate", None
@@ -386,6 +415,8 @@ class DynamoCompiler:
             "linalg_polar.default": LinalgPolarOp,
             "linalg_matrix_sqrth.default": MatrixSqrthOp,
             "_upsample_inter_area2d.default": InterArea2dOp,
+            "_upsample_inter_area2d.vec": InterArea2dOp,
+            "_upsample_inter_area2d.out": InterArea2dOp,
             "_philox_key_split.default": PhiloxKeySplitOp,
             "neg.default": NegOp,
             "cat.default": CatOp,
@@ -427,22 +458,35 @@ class DynamoCompiler:
             "getitem": GetItemOp,
             "convolution.default": Conv2dOp,
             "max_pool2d_with_indices.default": MaxPool2dWithIndicesOp,
+            "max_pool2d_with_indices.out": MaxPool2dWithIndicesOp,
             "_low_memory_max_pool_with_offsets.default": LowMemoryMaxPoolWithOffsetsOp,
             "_low_memory_max_pool_offsets_to_indices.default": LowMemoryMaxPoolOffsetsToIndicesOp,
             "max_pool1d.default": MaxPool1dOp,
             "max_pool1d_with_indices.default": MaxPool1dOp,
+            "max_pool1d_with_indices.out": MaxPool1dOp,
             "max_pool3d.default": MaxPool3dOp,
             "max_pool3d_with_indices.default": MaxPool3dOp,
+            "max_pool3d_with_indices.out": MaxPool3dOp,
             "fractional_max_pool2d.default": FractionalMaxPool2dOp,
             "fractional_max_pool2d.output": FractionalMaxPool2dOp,
+            "fractional_max_pool3d.default": FractionalMaxPool3dOp,
+            "fractional_max_pool3d.output": FractionalMaxPool3dOp,
             "avg_pool1d.default": AvgPool1dOp,
+            "avg_pool1d.out": AvgPool1dOp,
             "avg_pool3d.default": AvgPool3dOp,
+            "avg_pool3d.out": AvgPool3dOp,
             "adaptive_max_pool1d.default": AdaptiveMaxPool1dOp,
+            "adaptive_max_pool1d.out": AdaptiveMaxPool1dOp,
             "adaptive_max_pool2d.default": AdaptiveMaxPool2dOp,
-            "adaptive_max_pool3d.default": MaxPool3dOp,
+            "adaptive_max_pool2d.out": AdaptiveMaxPool2dOp,
+            "adaptive_max_pool3d.default": AdaptiveMaxPool3dOp,
+            "adaptive_max_pool3d.out": AdaptiveMaxPool3dOp,
             "adaptive_avg_pool1d.default": AdaptiveAvgPool1dOp,
             "_adaptive_avg_pool2d.default": AdaptiveAvgPool2dOp,
+            "_adaptive_avg_pool2d.out": AdaptiveAvgPool2dOp,
+            "adaptive_avg_pool2d.out": AdaptiveAvgPool2dOp,
             "_adaptive_avg_pool3d.default": AdaptiveAvgPool3dOp,
+            "_adaptive_avg_pool3d.out": AdaptiveAvgPool3dOp,
             "_low_memory_max_pool2d_with_offsets.default": MaxPool2dWithIndicesOp,
             "relu.default": ReluOp,
             "iota.default": IotaOp,
@@ -478,6 +522,7 @@ class DynamoCompiler:
             "min.default": AminOp,
             "min.unary_out": AminOp,
             "avg_pool2d.default": AvgPool2dOp,
+            "avg_pool2d.out": AvgPool2dOp,
             "logical_xor.default": LogicalXorOp,
             "prod.default": ProdOp,
             "prod.dim_int": ProdOp,
@@ -572,14 +617,56 @@ class DynamoCompiler:
             "_native_batch_norm_legit.no_stats": NativeBatchNormLegitNoStatsOp,
             "_native_batch_norm_legit_no_training.default": NativeBatchNormLegitNoTrainingOp,
             "native_dropout.default": NativeDropoutOp,
-            "_upsample_lanczos2d_aa_backward.default": UpsampleLanczos2dBackwardOp,
-            "_upsample_lanczos2d_aa.default": UpsampleLanczos2dOp,
+            "native_dropout.out": NativeDropoutOp,
+            "_upsample_bilinear2d_aa.default": UpsampleAntialias2dOp,
+            "_upsample_bilinear2d_aa.vec": UpsampleAntialias2dOp,
+            "_upsample_bilinear2d_aa.out": UpsampleAntialias2dOp,
+            "_upsample_bicubic2d_aa.default": UpsampleAntialias2dOp,
+            "_upsample_bicubic2d_aa.vec": UpsampleAntialias2dOp,
+            "_upsample_bicubic2d_aa.out": UpsampleAntialias2dOp,
+            "_upsample_lanczos2d_aa.default": UpsampleAntialias2dOp,
+            "_upsample_lanczos2d_aa.vec": UpsampleAntialias2dOp,
+            "_upsample_lanczos2d_aa.out": UpsampleAntialias2dOp,
+            "_upsample_bilinear2d_aa_backward.default": UpsampleAntialias2dBackwardOp,
+            "_upsample_bilinear2d_aa_backward.grad_input": UpsampleAntialias2dBackwardOp,
+            "_upsample_bicubic2d_aa_backward.default": UpsampleAntialias2dBackwardOp,
+            "_upsample_bicubic2d_aa_backward.grad_input": UpsampleAntialias2dBackwardOp,
+            "_upsample_lanczos2d_aa_backward.default": UpsampleAntialias2dBackwardOp,
+            "_upsample_lanczos2d_aa_backward.grad_input": UpsampleAntialias2dBackwardOp,
             "upsample_bilinear2d.vec": UpsampleBilinear2dVecOp,
+            "upsample_bilinear2d.vec_out": UpsampleBilinear2dVecOp,
             "upsample_nearest2d.vec": UpsampleNearest2dVecOp,
+            "upsample_nearest2d.vec_out": UpsampleNearest2dVecOp,
             "upsample_trilinear3d.default": UpsampleTrilinear3dOp,
+            "upsample_trilinear3d.out": UpsampleTrilinear3dOp,
+            "upsample_nearest1d_backward.default": UpsampleNearestBackwardOp,
+            "upsample_nearest1d_backward.grad_input": UpsampleNearestBackwardOp,
+            "upsample_nearest2d_backward.default": UpsampleNearestBackwardOp,
+            "upsample_nearest2d_backward.grad_input": UpsampleNearestBackwardOp,
+            "upsample_nearest3d_backward.default": UpsampleNearestBackwardOp,
+            "upsample_nearest3d_backward.grad_input": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact1d_backward.default": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact1d_backward.grad_input": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact2d_backward.default": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact2d_backward.grad_input": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact3d_backward.default": UpsampleNearestBackwardOp,
+            "_upsample_nearest_exact3d_backward.grad_input": UpsampleNearestBackwardOp,
+            "upsample_linear1d_backward.default": UpsampleInterpolatedBackwardOp,
+            "upsample_linear1d_backward.grad_input": UpsampleInterpolatedBackwardOp,
+            "upsample_bilinear2d_backward.default": UpsampleInterpolatedBackwardOp,
+            "upsample_bilinear2d_backward.grad_input": UpsampleInterpolatedBackwardOp,
+            "upsample_bicubic2d_backward.default": UpsampleInterpolatedBackwardOp,
+            "upsample_bicubic2d_backward.grad_input": UpsampleInterpolatedBackwardOp,
+            "upsample_trilinear3d_backward.default": UpsampleInterpolatedBackwardOp,
+            "upsample_trilinear3d_backward.grad_input": UpsampleInterpolatedBackwardOp,
             "grid_sampler_2d.default": GridSampler2dOp,
+            "grid_sampler_2d.out": GridSampler2dOp,
             "grid_sampler_3d.default": GridSampler3dOp,
             "grid_sampler_3d.out": GridSampler3dOp,
+            "grid_sampler_2d_backward.default": GridSampler2dBackwardOp,
+            "grid_sampler_2d_backward.out": GridSampler2dBackwardOp,
+            "grid_sampler_3d_backward.default": GridSampler3dBackwardOp,
+            "grid_sampler_3d_backward.out": GridSampler3dBackwardOp,
             "col2im.default": Col2imOp,
             "sym_size.int": SymSizeOp,
             "sym_stride.int": SymStrideOp,
@@ -846,10 +933,28 @@ class DynamoCompiler:
             "norm.ScalarOpt_dim": NormScalarOptDimOp,
             # Backward operations (Gradient Computation)
             "_adaptive_avg_pool2d_backward.default": AdaptiveAvgPool2dBackwardOp,
+            "_adaptive_avg_pool2d_backward.out": AdaptiveAvgPool2dBackwardOp,
+            "_adaptive_avg_pool3d_backward.default": AdaptiveAvgPool3dBackwardOp,
+            "_adaptive_avg_pool3d_backward.out": AdaptiveAvgPool3dBackwardOp,
             "avg_pool2d_backward.default": AvgPool2dBackwardOp,
+            "avg_pool2d_backward.grad_input": AvgPool2dBackwardOp,
+            "avg_pool3d_backward.default": AvgPool3dBackwardOp,
+            "avg_pool3d_backward.grad_input": AvgPool3dBackwardOp,
+            "adaptive_max_pool2d_backward.default": IndexedMaxPoolBackwardOp,
+            "adaptive_max_pool2d_backward.grad_input": IndexedMaxPoolBackwardOp,
+            "adaptive_max_pool3d_backward.default": IndexedMaxPoolBackwardOp,
+            "adaptive_max_pool3d_backward.grad_input": IndexedMaxPoolBackwardOp,
+            "fractional_max_pool2d_backward.default": IndexedMaxPoolBackwardOp,
+            "fractional_max_pool2d_backward.grad_input": IndexedMaxPoolBackwardOp,
+            "fractional_max_pool3d_backward.default": IndexedMaxPoolBackwardOp,
+            "fractional_max_pool3d_backward.grad_input": IndexedMaxPoolBackwardOp,
             "convolution_backward.default": ConvolutionBackwardOp,
+            "convolution_backward.out": ConvolutionBackwardOp,
             "embedding_dense_backward.default": EmbeddingDenseBackwardOp,
             "max_pool2d_with_indices_backward.default": MaxPool2dWithIndicesBackwardOp,
+            "max_pool2d_with_indices_backward.grad_input": MaxPool2dWithIndicesBackwardOp,
+            "max_pool3d_with_indices_backward.default": IndexedMaxPoolBackwardOp,
+            "max_pool3d_with_indices_backward.grad_input": IndexedMaxPoolBackwardOp,
             "native_group_norm_backward.default": NativeGroupNormBackwardOp,
             "native_layer_norm_backward.default": NativeLayerNormBackwardOp,
             # Bitwise scalar operations
@@ -869,10 +974,27 @@ class DynamoCompiler:
             "bitwise_right_shift_.Tensor_Scalar": BitwiseRightShiftOp,
             # Padding operations
             "reflection_pad1d.default": ReflectionPad1dOp,
+            "reflection_pad1d.out": ReflectionPad1dOp,
             "reflection_pad2d.default": ReflectionPad2dOp,
+            "reflection_pad2d.out": ReflectionPad2dOp,
             "reflection_pad3d.default": ReflectionPad3dOp,
+            "reflection_pad3d.out": ReflectionPad3dOp,
             "replication_pad2d.default": ReplicationPad2dOp,
+            "replication_pad2d.out": ReplicationPad2dOp,
             "replication_pad3d.default": ReplicationPad3dOp,
+            "replication_pad3d.out": ReplicationPad3dOp,
+            "reflection_pad1d_backward.default": PaddingBackwardOp,
+            "reflection_pad1d_backward.grad_input": PaddingBackwardOp,
+            "reflection_pad2d_backward.default": PaddingBackwardOp,
+            "reflection_pad2d_backward.grad_input": PaddingBackwardOp,
+            "reflection_pad3d_backward.default": PaddingBackwardOp,
+            "reflection_pad3d_backward.grad_input": PaddingBackwardOp,
+            "replication_pad1d_backward.default": PaddingBackwardOp,
+            "replication_pad1d_backward.grad_input": PaddingBackwardOp,
+            "replication_pad2d_backward.default": PaddingBackwardOp,
+            "replication_pad2d_backward.grad_input": PaddingBackwardOp,
+            "replication_pad3d_backward.default": PaddingBackwardOp,
+            "replication_pad3d_backward.grad_input": PaddingBackwardOp,
             # Other missing core aten operations
             "empty_strided.default": EmptyStridedOp,
             "randperm.default": RandpermOp,
@@ -1616,17 +1738,39 @@ class DynamoCompiler:
             # memref lowering can materialize a contiguous buffer, e.g.
             # for a transposed clone or a channels-last resize.
             output_strides = {}
+            output_memory_formats = {}
             uninitialized = set()
             scalar_output_casters = {}
             for index, node in enumerate(tensor_outputs):
                 caster = _scalar_output_caster(node)
                 if caster is not None:
                     scalar_output_casters[index] = caster
+                if (
+                    isinstance(node, torch.fx.Node)
+                    and node.target in _PADDING_BACKWARD_LAYOUT_TARGETS
+                    and len(node.args) > 1
+                ):
+                    src_node = node.args[1]
+                    src_val = (
+                        src_node.meta.get(
+                            "example_value", src_node.meta.get("val")
+                        )
+                        if isinstance(src_node, torch.fx.Node)
+                        else src_node
+                    )
+                    if isinstance(src_val, torch.Tensor):
+                        from torch._prims_common import suggest_memory_format
+
+                        output_memory_formats[index] = suggest_memory_format(
+                            src_val
+                        )
                 schema = getattr(node.target, "_schema", None)
                 if schema is not None and schema.name in (
                     "aten::clone",
                     "aten::empty_strided",
                     "aten::_upsample_inter_area2d",
+                    "aten::_upsample_bilinear2d_aa",
+                    "aten::_upsample_bicubic2d_aa",
                     "aten::_upsample_lanczos2d_aa",
                 ):
                     if schema.name == "aten::empty_strided":
@@ -1640,6 +1784,7 @@ class DynamoCompiler:
             graph._tensor_outputs_count = len(tensor_outputs)
             graph._non_tensor_outputs = non_tensor_outputs
             graph._output_strides = output_strides
+            graph._output_memory_formats = output_memory_formats
             graph._uninitialized_outputs = uninitialized
             graph._scalar_output_casters = scalar_output_casters
             self._imported_graphs.append(graph)
@@ -2084,6 +2229,7 @@ class DynamoCompiler:
     def _assemble_graph_outputs(self, graph, raw_outs: list) -> list:
         outs = list(raw_outs)
         output_strides = getattr(graph, "_output_strides", {})
+        output_memory_formats = getattr(graph, "_output_memory_formats", {})
         uninitialized = getattr(graph, "_uninitialized_outputs", set())
         scalar_casters = getattr(graph, "_scalar_output_casters", {})
         non_tensor_outputs = getattr(graph, "_non_tensor_outputs", {})
@@ -2098,6 +2244,11 @@ class DynamoCompiler:
                 )
                 if index not in uninitialized:
                     outs[index].copy_(out)
+        for index, memory_format in output_memory_formats.items():
+            if memory_format is not None:
+                outs[index] = outs[index].contiguous(
+                    memory_format=memory_format
+                )
         for index, caster in scalar_casters.items():
             out = outs[index]
             outs[index] = caster(

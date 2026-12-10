@@ -266,9 +266,29 @@ from ..graph import (
     ZerosLikeOp,
     ZerosOp,
 )
+from ._antialias_backward import upsample_antialias2d_backward
+from ._antialias_upsample import upsample_antialias2d
+from ._grid_sampler import (
+    _cast_tensor as _gs_cast_tensor,
+)
+from ._grid_sampler import (
+    _zero_tensor as _gs_zero_tensor,
+)
+from ._grid_sampler import (
+    grid_sampler_2d_backward_op,
+    grid_sampler_3d_backward_op,
+)
+from ._grid_sampler import (
+    grid_sampler_2d_op as _exact_grid_sampler_2d_op,
+)
+from ._grid_sampler import (
+    grid_sampler_3d_op as _exact_grid_sampler_3d_op,
+)
 from ._inter_area import upsample_inter_area2d
-from ._lanczos2d import upsample_lanczos2d, upsample_lanczos2d_backward
+from ._interpolation_backward import upsample_interpolation_backward
 from ._lapack import matrix_sqrth, polar
+from ._nearest_backward import upsample_nearest_backward
+from ._padding_backward import padding_backward
 from ._philox import (
     philox_key_fold,
     philox_key_fold_tensor,
@@ -276,6 +296,14 @@ from ._philox import (
     philox_normal,
     philox_randint,
     philox_uniform,
+)
+from ._pool_conv_backward import (
+    adaptive_avg_pool_backward,
+    adaptive_max_pool_op,
+    avg_pool2d_backward,
+    avg_pool3d_backward,
+    fractional_max_pool_op,
+    indexed_max_pool_backward,
 )
 from ._sym_metadata import (
     sym_is_contiguous_op,
@@ -2758,6 +2786,51 @@ def _match_collapse_groups(input_shape, output_shape):
     return groups
 
 
+def _materialize_contiguous_tensor(src, shape, elem_type):
+    rank = len(shape)
+    out_type = ir.RankedTensorType.get(shape, elem_type)
+    init = tensor.EmptyOp(shape, elem_type).result
+    out_map = ir.AffineMapAttr.get(
+        ir.AffineMap.get_permutation(list(range(rank)))
+    )
+    iter_types = ir.ArrayAttr.get(
+        [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+    )
+    op = linalg.GenericOp(
+        [out_type], [], [init], ir.ArrayAttr.get([out_map]), iter_types
+    )
+    blk = ir.Block.create_at_start(op.region, [elem_type])
+    with ir.InsertionPoint(blk):
+        coords = [
+            linalg.IndexOp(ir._i64Attr(d, None)).result for d in range(rank)
+        ]
+        linalg.YieldOp([tensor.ExtractOp(src, coords).result])
+    return op.result
+
+
+def _gather_removed_dim(src, out_shape, elem_type, dim: int, selected_index):
+    out_rank = len(out_shape)
+    out_type = ir.RankedTensorType.get(out_shape, elem_type)
+    init = tensor.EmptyOp(out_shape, elem_type).result
+    out_map = ir.AffineMapAttr.get(
+        ir.AffineMap.get_permutation(list(range(out_rank)))
+    )
+    iter_types = ir.ArrayAttr.get(
+        [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * out_rank
+    )
+    op = linalg.GenericOp(
+        [out_type], [], [init], ir.ArrayAttr.get([out_map]), iter_types
+    )
+    blk = ir.Block.create_at_start(op.region, [elem_type])
+    with ir.InsertionPoint(blk):
+        coords = [
+            linalg.IndexOp(ir._i64Attr(d, None)).result for d in range(out_rank)
+        ]
+        coords.insert(dim, selected_index)
+        linalg.YieldOp([tensor.ExtractOp(src, coords).result])
+    return op.result
+
+
 def _reshape_or_extract_for_complex(input_tensor, output_shape):
     input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
     element_type = ir.RankedTensorType(input_tensor.type).element_type
@@ -2766,6 +2839,27 @@ def _reshape_or_extract_for_complex(input_tensor, output_shape):
         int(a) == int(b) for a, b in zip(output_shape, input_shape)
     ):
         return input_tensor
+
+    if 0 in output_shape or 0 in input_shape:
+        return tensor.EmptyOp(
+            [int(x) for x in output_shape], element_type
+        ).result
+
+    if (
+        isinstance(input_tensor, ir.OpResult)
+        and (
+            input_tensor.owner.name == "tensor.extract_slice"
+            or (
+                input_tensor.owner.name == "tosa.slice"
+                and len(input_shape) >= 2
+            )
+        )
+        and len(input_shape) >= 1
+        and all(int(d) > 0 for d in input_shape)
+    ):
+        input_tensor = _materialize_contiguous_tensor(
+            input_tensor, input_shape, element_type
+        )
 
     if "complex<" in str(element_type):
         result_type = ir.RankedTensorType.get(output_shape, element_type)
@@ -2812,29 +2906,33 @@ def unsqueeze_op(node: UnsqueezeOp, symbol_table):
 
 
 def select_op(node: SelectOp, symbol_table):
-    """
-    Import the select operation.
-    From buddy graph ir's `SelectOp` operator to MLIR TOSA `reshape`
-    operation.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    dim = node.args[1]
-    index = node.args[2]
+    """Gather a statically indexed slice with the selected axis removed."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    source_type = ir.RankedTensorType(source.type)
+    shape = list(source_type.shape)
+    rank = len(shape)
+    dim, index = int(node.args[1]), int(node.args[2])
+    if dim < 0:
+        dim += rank
+    if not 0 <= dim < rank or any(size < 0 for size in shape):
+        raise NotImplementedError("select requires a static input shape")
+    if index < 0:
+        index += shape[dim]
+    if not 0 <= index < shape[dim]:
+        raise IndexError("select index is out of bounds")
 
-    sizes = ir.RankedTensorType(input_tensor.type).shape
-
-    new_sizes = sizes[:dim] + [1] + sizes[dim + 1 :]
-    start = [0] * len(sizes)
-    start[dim] = index
-
-    result_element_type = ir.RankedTensorType(input_tensor.type).element_type
-    output_type = ir.RankedTensorType.get(new_sizes, result_element_type)
-    start_operand = _create_shape_operand(start)
-    size_operand = _create_shape_operand(new_sizes)
-    op = tosa.SliceOp(output_type, input_tensor, start_operand, size_operand)
-
-    reshape_sizes = sizes[:dim] + sizes[dim + 1 :]
-    return _reshape_or_extract_for_complex(op.results[0], reshape_sizes)
+    out_shape = shape[:dim] + shape[dim + 1 :]
+    output_type = ir.RankedTensorType.get(out_shape, source_type.element_type)
+    if 0 in out_shape:
+        return tensor.EmptyOp(out_shape, source_type.element_type).result
+    index_type = ir.IndexType.get()
+    selected_index = arith.ConstantOp(index_type, index).result
+    if rank == 1:
+        val = tensor.ExtractOp(source, [selected_index]).result
+        return tensor.FromElementsOp(output_type, [val]).result
+    return _gather_removed_dim(
+        source, out_shape, source_type.element_type, dim, selected_index
+    )
 
 
 def slice_op(node: SliceOp, symbol_table):
@@ -6965,57 +7063,36 @@ def max_dim_op(node: MaxDimOp, symbol_table):
 
 
 def unbind_op(node: UnbindOp, symbol_table):
-    """
-    Import the unbind operation.
-    From buddy graph ir's `UnbindOp` operator to MLIR TOSA operations.
-    Removes a dimension and returns a tuple of sliced tensors.
-    aten.unbind(input, dim) -> tuple[Tensor, ...]
-
-    Note: Since MLIR functions return a fixed number of outputs, we need to
-    know the size at compile time. This returns slices along the dimension.
-    """
+    """Gather statically indexed slices along dim with that axis removed."""
     input1 = symbol_table.get((str(node.args[0]), 0))
-    dim = node.args[1] if len(node.args) > 1 else 0
+    dim = int(node.args[1]) if len(node.args) > 1 else 0
 
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     input_dtype = ir.RankedTensorType(input1.type).element_type
-
-    # Handle negative dim
+    rank = len(input_shape)
     if dim < 0:
-        dim = len(input_shape) + dim
+        dim += rank
 
     num_outputs = input_shape[dim]
-
-    # Create output shape (remove the unbind dimension)
     output_shape = input_shape[:dim] + input_shape[dim + 1 :]
-    if not output_shape:
-        output_shape = []
+    output_type = ir.RankedTensorType.get(output_shape, input_dtype)
+    index_type = ir.IndexType.get()
 
     results = []
     for i in range(num_outputs):
-        # Slice along dim
-        start = [0] * len(input_shape)
-        start[dim] = i
-        size = input_shape.copy()
-        size[dim] = 1
-
-        start_operand = _create_shape_operand(start)
-        size_operand = _create_shape_operand(size)
-        slice_result = tosa.SliceOp(
-            ir.RankedTensorType.get(size, input_dtype),
-            input1,
-            start_operand,
-            size_operand,
-        ).result
-
-        # Squeeze the dimension
-        if output_shape:
-            output_shape_operand = _create_shape_operand(output_shape)
-            squeezed = tosa.ReshapeOp(slice_result, output_shape_operand).result
-            results.append(squeezed)
+        if 0 in output_shape:
+            results.append(tensor.EmptyOp(output_shape, input_dtype).result)
+            continue
+        selected_index = arith.ConstantOp(index_type, i).result
+        if rank == 1:
+            val = tensor.ExtractOp(input1, [selected_index]).result
+            results.append(tensor.FromElementsOp(output_type, [val]).result)
         else:
-            # Scalar case
-            results.append(slice_result)
+            results.append(
+                _gather_removed_dim(
+                    input1, output_shape, input_dtype, dim, selected_index
+                )
+            )
 
     return tuple(results)
 
@@ -11559,13 +11636,13 @@ def convolution_backward_op(node: ConvolutionBackwardOp, symbol_table):
         for value in (source, weight, grad)
     ]
     dtype = ir.RankedTensorType(source.type).element_type
-    zero = arith.ConstantOp(dtype, 0.0).result
+    work_dtype = ir.F32Type.get() if str(dtype) in ("f16", "bf16") else dtype
     first, step = _index(0), _index(1)
 
-    def zeros(shape):
-        return tensor.SplatOp(
-            ir.RankedTensorType.get(shape, dtype), zero, []
-        ).result
+    def to_work(val):
+        return (
+            val if dtype == work_dtype else arith.ExtFOp(work_dtype, val).result
+        )
 
     def bounds(shape):
         return [(first, _index(n), step) for n in shape]
@@ -11576,23 +11653,33 @@ def convolution_backward_op(node: ConvolutionBackwardOp, symbol_table):
         return tensor.InsertOp(updated, dest, pos).result
 
     dx, dw, db = (
-        zeros(shape if enabled else [0])
+        _gs_zero_tensor(shape, work_dtype) if enabled else None
         for shape, enabled in zip((xshape, wshape, [gshape[1]]), mask)
     )
-    if mask[2]:
+    if mask[2] and 0 not in gshape:
 
         def bias(indices, state):
-            val = tensor.ExtractOp(grad, list(indices)).result
+            val = to_work(tensor.ExtractOp(grad, list(indices)).result)
             return [add_at(state[0], [indices[1]], val)]
 
         (db,) = _loops(bounds(gshape), [db], bias)
 
-    if mask[0] or mask[1]:
+    if (
+        (mask[0] or mask[1])
+        and 0 not in xshape
+        and 0 not in wshape
+        and 0 not in gshape
+    ):
         outer_shape, inner_shape = (
             (xshape, gshape) if transposed else (gshape, xshape)
         )
         rank = len(stride)
         per_group = outer_shape[1] // groups
+        active_init = []
+        if mask[0]:
+            active_init.append(dx)
+        if mask[1]:
+            active_init.append(dw)
 
         def product(indices, state):
             n, channel = indices[:2]
@@ -11621,25 +11708,45 @@ def convolution_backward_op(node: ConvolutionBackwardOp, symbol_table):
             wp = [channel, local, *kernel]
             branch = scf.IfOp(valid, [v.type for v in state], has_else=True)
             with ir.InsertionPoint(branch.then_block):
-                gradient = tensor.ExtractOp(grad, gp).result
+                gradient = to_work(tensor.ExtractOp(grad, gp).result)
                 updated = list(state)
+                slot = 0
                 if mask[0]:
-                    w = tensor.ExtractOp(weight, wp).result
-                    updated[0] = add_at(
-                        state[0], xp, arith.MulFOp(w, gradient).result
+                    w = to_work(tensor.ExtractOp(weight, wp).result)
+                    updated[slot] = add_at(
+                        state[slot], xp, arith.MulFOp(w, gradient).result
                     )
+                    slot += 1
                 if mask[1]:
-                    x = tensor.ExtractOp(source, xp).result
-                    updated[1] = add_at(
-                        state[1], wp, arith.MulFOp(x, gradient).result
+                    x = to_work(tensor.ExtractOp(source, xp).result)
+                    updated[slot] = add_at(
+                        state[slot], wp, arith.MulFOp(x, gradient).result
                     )
                 scf.YieldOp(updated)
             with ir.InsertionPoint(branch.else_block):
                 scf.YieldOp(state)
             return list(branch.results)
 
-        dx, dw = _loops(bounds([*outer_shape, *wshape[1:]]), [dx, dw], product)
-    return dx, dw, db
+        active_res = _loops(
+            bounds([*outer_shape, *wshape[1:]]), active_init, product
+        )
+        slot = 0
+        if mask[0]:
+            dx = active_res[slot]
+            slot += 1
+        if mask[1]:
+            dw = active_res[slot]
+    return (
+        _gs_cast_tensor(dx, xshape, work_dtype, dtype)
+        if dx is not None
+        else None,
+        _gs_cast_tensor(dw, wshape, work_dtype, dtype)
+        if dw is not None
+        else None,
+        _gs_cast_tensor(db, [gshape[1]], work_dtype, dtype)
+        if db is not None
+        else None,
+    )
 
 
 def native_group_norm_backward_op(
@@ -14500,7 +14607,14 @@ ops_registry = {
     "AvgPool2dOp": avg_pool2d_op,
     # AvgPool3dOp moved to linalg.py (full implementation)
     "AdaptiveMaxPool1dOp": adaptive_max_pool1d_op,
-    "AdaptiveMaxPool2dOp": adaptive_max_pool2d_op,
+    "AdaptiveMaxPool2dOp": lambda node, st: adaptive_max_pool_op(node, st, 2),
+    "AdaptiveMaxPool3dOp": lambda node, st: adaptive_max_pool_op(node, st, 3),
+    "FractionalMaxPool2dOp": lambda node, st: fractional_max_pool_op(
+        node, st, 2
+    ),
+    "FractionalMaxPool3dOp": lambda node, st: fractional_max_pool_op(
+        node, st, 3
+    ),
     "AdaptiveAvgPool1dOp": adaptive_avg_pool1d_op,
     "AdaptiveAvgPool2dOp": adaptive_avg_pool2d_op,
     "AdaptiveAvgPool3dOp": adaptive_avg_pool3d_op,
@@ -14619,7 +14733,11 @@ ops_registry = {
     "NativeBatchNormLegitNoTrainingOp": native_batch_norm_legit_no_training_op,
     "NativeDropoutOp": native_dropout_op,
     # Upsampling operations
-    "UpsampleLanczos2dBackwardOp": upsample_lanczos2d_backward,
+    "UpsampleLanczos2dBackwardOp": upsample_antialias2d_backward,
+    "UpsampleAntialias2dOp": upsample_antialias2d,
+    "UpsampleAntialias2dBackwardOp": upsample_antialias2d_backward,
+    "UpsampleInterpolatedBackwardOp": upsample_interpolation_backward,
+    "UpsampleNearestBackwardOp": upsample_nearest_backward,
     "PhiloxKeyFoldOp": philox_key_fold,
     "PhiloxKeyFoldTensorOp": philox_key_fold_tensor,
     "PhiloxUniformOp": philox_uniform,
@@ -14629,12 +14747,15 @@ ops_registry = {
     "MatrixSqrthOp": matrix_sqrth,
     "InterArea2dOp": upsample_inter_area2d,
     "PhiloxKeySplitOp": philox_key_split,
-    "UpsampleLanczos2dOp": upsample_lanczos2d,
+    "UpsampleLanczos2dOp": upsample_antialias2d,
     "UpsampleBilinear2dVecOp": upsample_bilinear2d_vec_op,
     "UpsampleNearest2dVecOp": upsample_nearest2d_vec_op,
     "UpsampleTrilinear3dOp": upsample_trilinear3d_op,
     # Grid sampling
-    "GridSampler2dOp": grid_sampler_2d_op,
+    "GridSampler2dOp": _exact_grid_sampler_2d_op,
+    "GridSampler3dOp": _exact_grid_sampler_3d_op,
+    "GridSampler2dBackwardOp": grid_sampler_2d_backward_op,
+    "GridSampler3dBackwardOp": grid_sampler_3d_backward_op,
     # Image operations
     "Col2imOp": col2im_op,
     # Symbolic shape operations
@@ -14701,8 +14822,17 @@ ops_registry = {
     "MaskedScatterOp": masked_scatter_op,
     "RevOp": rev_op,
     # Backward operations (Gradient Computation)
-    "AdaptiveAvgPool2dBackwardOp": adaptive_avg_pool2d_backward_op,
-    "AvgPool2dBackwardOp": avg_pool2d_backward_op,
+    "AdaptiveAvgPool2dBackwardOp": lambda node, st: adaptive_avg_pool_backward(
+        node, st, 2
+    ),
+    "AdaptiveAvgPool3dBackwardOp": lambda node, st: adaptive_avg_pool_backward(
+        node, st, 3
+    ),
+    "AvgPool2dBackwardOp": avg_pool2d_backward,
+    "AvgPool3dBackwardOp": avg_pool3d_backward,
+    "MaxPool2dWithIndicesBackwardOp": indexed_max_pool_backward,
+    "IndexedMaxPoolBackwardOp": indexed_max_pool_backward,
+    "PaddingBackwardOp": padding_backward,
     "ConvolutionBackwardOp": convolution_backward_op,
     "NativeGroupNormBackwardOp": native_group_norm_backward_op,
     "NativeLayerNormBackwardOp": native_layer_norm_backward_op,

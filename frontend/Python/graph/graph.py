@@ -1296,6 +1296,8 @@ class GraphImporter:
 
         if isinstance(op_ret, tuple | list | ir.OpResultList):
             for i, operation in enumerate(op_ret):
+                if operation is None:
+                    continue
                 if isinstance(operation, ir.Operation) or isinstance(
                     operation, ir.OpView
                 ):
