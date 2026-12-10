@@ -1,11 +1,9 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
 
 import torch
-import torch._dynamo as dynamo
-from torch._inductor.decomposition import decompositions as inductor_decomp
-
 from buddy.compiler.frontend import DynamoCompiler
 from buddy.compiler.ops import tosa
+from torch._inductor.decomposition import decompositions as inductor_decomp
 
 
 def foo(x, dim, index):
@@ -30,11 +28,9 @@ print(graph._imported_module)
 
 # CHECK: module {
 # CHECK-LABEL: func.func @forward
-# CHECK: %{{.*}} = tosa.const_shape
-# CHECK: %{{.*}} = tosa.const_shape
-# CHECK: %{{.*}} = tosa.slice
-# CHECK: %{{.*}} = tosa.const_shape
-# CHECK: %{{.*}} = tosa.reshape
+# CHECK: %[[INDEX:.*]] = arith.constant 2 : index
+# CHECK: %{{.*}} = linalg.generic
+# CHECK: tensor.extract %{{.*}}[%{{.*}}, %[[INDEX]], %{{.*}}]
 # CHECK: return %{{.*}} : tensor<3x2xf32>
 # CHECK: }
 # CHECK: }
