@@ -257,7 +257,7 @@ def _uniform_sample(node, symbol_table, dtype, shape):
     digits = {"f16": 11, "bf16": 8, "f32": 24, "f64": 53}[str(dtype)]
     lanes = 2 if str(dtype) == "f64" else 4
     compute = ir.F64Type.get() if lanes == 2 else ir.F32Type.get()
-    tensor_bounds = node._torch_op.endswith(".Tensor")
+    tensor_bounds = node._torch_op.endswith((".Tensor", ".Tensor_out"))
     if tensor_bounds:
         low = symbol_table[(str(_argument(node, 2, "low")), 0)]
         high = symbol_table[(str(_argument(node, 3, "high")), 0)]
