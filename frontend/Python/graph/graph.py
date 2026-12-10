@@ -679,10 +679,16 @@ class Graph:
                     np_type = np.dtype(np.bool_)
                 case "i8":
                     np_type = np.dtype(np.int8)
+                case "i16":
+                    np_type = np.dtype(np.int16)
                 case "i32":
                     np_type = np.dtype(np.int32)
                 case "ui8":
                     np_type = np.dtype(np.uint8)
+                case "ui16":
+                    np_type = np.dtype(np.uint16)
+                case "ui32":
+                    np_type = np.dtype(np.uint32)
                 case "ui64":
                     np_type = np.dtype(np.uint64)
                 case "i64":
@@ -696,6 +702,9 @@ class Graph:
                     np_type = np.dtype(np.float32)
                 case "f64":
                     np_type = np.dtype(np.float64)
+                case "complex<f16>":
+                    # Complex32 (2 x f16) is transported as raw 32-bit words.
+                    np_type = np.dtype(np.uint32)
                 case "complex<f32>":
                     np_type = np.dtype(np.complex64)
                 case "complex<f64>":
@@ -918,10 +927,16 @@ class GraphImporter:
         match dtype:
             case TensorDType.Int8:
                 return ir.IntegerType.get_signless(8)
+            case TensorDType.Int16:
+                return ir.IntegerType.get_signless(16)
             case TensorDType.Int32:
                 return ir.IntegerType.get_signless(32)
             case TensorDType.UInt8:
                 return ir.IntegerType.get_unsigned(8)
+            case TensorDType.UInt16:
+                return ir.IntegerType.get_unsigned(16)
+            case TensorDType.UInt32:
+                return ir.IntegerType.get_unsigned(32)
             case TensorDType.UInt64:
                 return ir.IntegerType.get_unsigned(64)
             case TensorDType.Int64:
@@ -936,6 +951,8 @@ class GraphImporter:
                 return ir.F64Type.get()
             case TensorDType.Bool:
                 return ir.IntegerType.get_signless(1)
+            case TensorDType.Complex32:
+                return ir.ComplexType.get(ir.F16Type.get())
             case TensorDType.Complex64:
                 return ir.ComplexType.get(ir.F32Type.get())
             case TensorDType.Complex128:

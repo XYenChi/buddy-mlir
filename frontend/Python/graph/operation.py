@@ -3596,3 +3596,25 @@ class BernoulliOp(Op):
     def __init__(self) -> None:
         super().__init__()
         self._op_type = OpType.ElementwiseType
+
+
+class AddCDivOp(Op):
+    """
+    Pointwise scaled quotient addition operation.
+    Implements aten.addcdiv.default.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
+class FmaOp(Op):
+    """
+    Fused multiply-add primitive operation.
+    Implements prims.fma.default.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ElementwiseType

@@ -40,6 +40,10 @@ from torch._decomp import get_decompositions
 from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.experimental.proxy_tensor import make_fx
 
+from .foreach_decompositions import (
+    foreach_decompositions,
+    prepare_pre_aot_foreach_graph,
+)
 from .foreach_reductions import foreach_powsum, linalg_powsum
 from .graph import DeviceType, Graph, NodeType, TensorDType
 from .graph.operation import *
@@ -55,6 +59,10 @@ from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
 from .ops.math import ops_registry as math_ops_registry
 from .ops.tosa import ops_registry as tosa_ops_registry
+from .optimizer_decompositions import (
+    optimizer_decompositions,
+    prepare_optimizer_graph,
+)
 from .trace.config import TraceConfig as _TraceConfig
 
 EXTERNAL_CALL_TRANSFORM_GROUPS = {
@@ -317,6 +325,10 @@ class DynamoCompiler:
             self._aot_autograd_decomposition.setdefault(
                 grouped.default, grouped_mm
             )
+        for op, decomposition in foreach_decompositions().items():
+            self._aot_autograd_decomposition.setdefault(op, decomposition)
+        for op, decomposition in optimizer_decompositions().items():
+            self._aot_autograd_decomposition.setdefault(op, decomposition)
         foreach_mm = getattr(torch.ops.aten, "_foreach_mm", None)
         if foreach_mm is not None:
             self._aot_autograd_decomposition.setdefault(
@@ -396,12 +408,14 @@ class DynamoCompiler:
             "clone.default": CloneOp,
             "silu.default": SiluOp,
             "add.Tensor": AddOp,
+            "addcdiv.default": AddCDivOp,
             "addcmul.default": AddCMulOp,
             "addmm.default": AddMMOp,
             "addbmm.default": AddbmmOp,
             "addbmm_.default": AddbmmOp,
             "permute.default": PermuteOp,
             "convert_element_type.default": ConvertElementTypeOp,
+            "fma.default": FmaOp,
             "sum.dim_IntList": SumDimOp,
             "tanh.default": TanhOp,
             "sub.Tensor": SubOp,
@@ -916,12 +930,18 @@ class DynamoCompiler:
         match dtype:
             case "torch.uint8":
                 return TensorDType.UInt8
+            case "torch.uint16":
+                return TensorDType.UInt16
+            case "torch.uint32":
+                return TensorDType.UInt32
             case "torch.uint64":
                 return TensorDType.UInt64
             case "torch.int64":
                 return TensorDType.Int64
             case "torch.int32":
                 return TensorDType.Int32
+            case "torch.int16":
+                return TensorDType.Int16
             case "torch.int8":
                 return TensorDType.Int8
             case "torch.float16":
@@ -932,6 +952,8 @@ class DynamoCompiler:
                 return TensorDType.Float32
             case "torch.float64":
                 return TensorDType.Float64
+            case "torch.complex32":
+                return TensorDType.Complex32
             case "torch.complex64":
                 return TensorDType.Complex64
             case "torch.complex128":
@@ -1009,6 +1031,13 @@ class DynamoCompiler:
         return node_shape, node_dtype
 
     def _resolve_single_output_meta(self, gm_node, tensor_meta, schema):
+        # torch.fx shape propagation stores a TensorMetadata namedtuple, which
+        # is a tuple of (shape, dtype, requires_grad); multi-output nodes store
+        # a real list or tuple of metadata objects.
+        if isinstance(tensor_meta, (list, tuple)) and not hasattr(
+            tensor_meta, "dtype"
+        ):
+            tensor_meta = tensor_meta[0] if len(tensor_meta) == 1 else None
         if tensor_meta is not None:
             node_dtype = self._torch_dtype_translate(str(tensor_meta.dtype))
             return tensor_meta.shape, node_dtype
@@ -1139,6 +1168,9 @@ class DynamoCompiler:
             dynamo_run: The function of the ahead-of-time compiled module,
             return for torchdynamo's call.
         """
+
+        gm = prepare_pre_aot_foreach_graph(gm)
+        gm = prepare_optimizer_graph(gm, self._aot_autograd_decomposition)
 
         # params = {
         #     # **dict(gm.named_parameters(remove_duplicate=False)),
@@ -1494,37 +1526,45 @@ class DynamoCompiler:
                     else:
                         tensor_meta = gm_node.meta.get("tensor_meta")
                         val = gm_node.meta.get("val")
-                        # num_returns = len(gm_node.target._schema.returns)
                         schema = getattr(gm_node.target, "_schema", None)
-                        num_returns = (
-                            len(val)
-                            if isinstance(val, (list, tuple))
-                            else (
-                                len(getattr(schema, "returns", ()))
-                                if schema is not None
-                                else 1
-                            )
-                        )
-                        if num_returns == 1:
-                            node_shape, node_dtype = (
-                                self._resolve_single_output_meta(
-                                    gm_node, tensor_meta, schema
+                        if isinstance(val, (list, tuple)):
+                            if len(val) == 0:
+                                raise RuntimeError(
+                                    "Zero returns is not supported."
                                 )
-                            )
-                        elif num_returns > 1:
                             node_dtype = tuple(
                                 [
                                     self._torch_dtype_translate(
                                         str(val_item.dtype)
                                     )
+                                    if val_item is not None
+                                    else None
                                     for val_item in val
                                 ]
                             )
                             node_shape = tuple(
-                                [val_item.shape for val_item in val]
+                                [
+                                    val_item.shape
+                                    if val_item is not None
+                                    else None
+                                    for val_item in val
+                                ]
                             )
                         else:
-                            raise RuntimeError("Zero returns is not supported.")
+                            num_returns = (
+                                len(getattr(schema, "returns", ()))
+                                if schema is not None
+                                else 1
+                            )
+                            if num_returns <= 0:
+                                raise RuntimeError(
+                                    "Zero returns is not supported."
+                                )
+                            node_shape, node_dtype = (
+                                self._resolve_single_output_meta(
+                                    gm_node, tensor_meta, schema
+                                )
+                            )
 
                         gm_node_name = self._resolve_call_function_node_name(
                             gm_node.target
@@ -1984,6 +2024,12 @@ class DynamoCompiler:
                 if tensor.dtype == torch.bfloat16:
                     # NumPy transports BF16 memrefs as raw 16-bit words.
                     tensor = tensor.view(torch.uint16)
+                elif (
+                    hasattr(torch, "complex32")
+                    and tensor.dtype == torch.complex32
+                ):
+                    # NumPy transports Complex32 (2 x f16) as raw 32-bit words.
+                    tensor = tensor.view(torch.uint32)
                 return tensor.numpy()
 
             input_arrays = []
@@ -2028,6 +2074,8 @@ class DynamoCompiler:
                 )
                 if graph._output_element_types[i] == "bf16":
                     tensor = tensor.view(torch.bfloat16)
+                elif graph._output_element_types[i] == "complex<f16>":
+                    tensor = tensor.view(torch.complex32)
                 output_tensors.append(tensor)
             return output_tensors
 

@@ -52,6 +52,7 @@ from ..graph import (
     AdaptiveMaxPool1dOp,
     AdaptiveMaxPool2dOp,
     AddbmmOp,
+    AddCDivOp,
     AddCMulOp,
     AddMMOp,
     AddOp,
@@ -121,6 +122,7 @@ from ..graph import (
     FlipOp,
     FloorDivideOp,
     FloorOp,
+    FmaOp,
     FmodOp,
     FrexpOp,
     FullLikeOp,
@@ -283,7 +285,7 @@ from ._sym_metadata import (
     sym_stride_op,
 )
 from .utils import *
-from .utils import _index, _integer_sign_cast, _loops
+from .utils import _argument, _index, _integer_sign_cast, _loops
 
 
 def _build_range_tensor(
@@ -391,7 +393,7 @@ def _scalar_to_tensor(
 ):
     """Convert scalers to cooresponding tensors since MLIR
     doesn't support operation between scalers and tensors."""
-    if isinstance(element_type, ir.FloatType):
+    if _is_float_type(element_type):
         element = ir.FloatAttr.get(element_type, float(scalar))
     else:
         element = ir.IntegerAttr.get(element_type, int(scalar))
@@ -786,6 +788,107 @@ def addcmul_op(node: AddCMulOp, symbol_table):
     if value != 1:
         product = _gen_arith_binary_op(product, value, tosa.MulOp).result
     return _gen_arith_binary_op(input_, product, tosa.AddOp)
+
+
+def _lower_float_ternary(node, symbol_table, compute):
+    """Build a broadcastable scalar region for three floating tensor operands."""
+    shape = list(node.tensor_meta["shape"])
+    out_type = mlir_element_type_get(node.tensor_meta["dtype"])
+    supported = (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type)
+    if not isinstance(out_type, supported):
+        raise NotImplementedError(
+            "ternary operation requires floating-point output"
+        )
+    if 0 in shape and all(dim >= 0 for dim in shape):
+        return tensor.EmptyOp(shape, out_type).result
+    acc_type = (
+        ir.F64Type.get()
+        if isinstance(out_type, ir.F64Type)
+        else ir.F32Type.get()
+    )
+    inputs = [
+        _scalar_to_tensor(arg, acc_type, [])
+        if isinstance(arg, (int, float))
+        else symbol_table[(str(arg), 0)]
+        for arg in node.args[:3]
+    ]
+    input_types = [ir.RankedTensorType(value.type) for value in inputs]
+    if any(dim < 0 for dim in shape) or any(
+        dim < 0 for ty in input_types for dim in ty.shape
+    ):
+        raise NotImplementedError(
+            "floating ternary operation requires static shapes"
+        )
+    if not all(isinstance(ty.element_type, supported) for ty in input_types):
+        raise NotImplementedError(
+            "ternary operation requires floating-point tensors"
+        )
+    rank = len(shape)
+    maps = [
+        ir.AffineMap.get(
+            rank,
+            0,
+            [
+                ir.AffineConstantExpr.get(0)
+                if size == 1
+                else ir.AffineDimExpr.get(rank - len(ty.shape) + dim)
+                for dim, size in enumerate(ty.shape)
+            ],
+        )
+        for ty in input_types
+    ]
+    output = tensor.EmptyOp(shape, out_type).result
+    op = linalg.GenericOp(
+        [output.type],
+        inputs,
+        [output],
+        ir.ArrayAttr.get(
+            [
+                ir.AffineMapAttr.get(m)
+                for m in maps + [ir.AffineMap.get_identity(rank)]
+            ]
+        ),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+        ),
+    )
+    block = ir.Block.create_at_start(
+        op.region, [ty.element_type for ty in input_types] + [out_type]
+    )
+    with ir.InsertionPoint(block):
+        operands = [
+            arith.ExtFOp(acc_type, v).result if v.type != acc_type else v
+            for v in block.arguments[:3]
+        ]
+        result = compute(acc_type, *operands)
+        if result.type != out_type:
+            result = arith.TruncFOp(out_type, result).result
+        linalg.YieldOp([result])
+    return op
+
+
+def addcdiv_op(node: AddCDivOp, symbol_table):
+    """Lower addcdiv with PyTorch's multiply/divide/add order."""
+    value = _argument(node, 3, "value", 1)
+    if not isinstance(value, (int, float)):
+        raise NotImplementedError("addcdiv requires a constant value")
+
+    def compute(acc_type, base, left, right):
+        scale = arith.ConstantOp(
+            acc_type, ir.FloatAttr.get(acc_type, float(value))
+        ).result
+        scaled = arith.MulFOp(scale, left).result
+        quotient = arith.DivFOp(scaled, right).result
+        return arith.AddFOp(base, quotient).result
+
+    return _lower_float_ternary(node, symbol_table, compute)
+
+
+def fma_op(node: FmaOp, symbol_table):
+    """Lower prims.fma emitted by fused optimizer and addcdiv decompositions."""
+    return _lower_float_ternary(
+        node, symbol_table, lambda _, a, b, c: math.FmaOp(a, b, c).result
+    )
 
 
 def sub_op(node: SubOp, symbol_table):
@@ -2804,6 +2907,8 @@ def slice_op(node: SliceOp, symbol_table):
 def _map_elements(value, result_type, convert):
     source = ir.RankedTensorType(value.type)
     shape = list(source.shape)
+    if 0 in shape and all(dim >= 0 for dim in shape):
+        return tensor.EmptyOp(shape, result_type).result
     sizes = [
         tensor.DimOp(value, arith.ConstantOp(ir.IndexType.get(), i)).result
         if dim < 0
@@ -2820,53 +2925,114 @@ def _map_elements(value, result_type, convert):
     return op.results[0]
 
 
+def _cast_element_scalar(element, source: ir.Type, target: ir.Type):
+    if source == target:
+        return element
+
+    bool_type = ir.IntegerType.get_signless(1)
+    if isinstance(source, ir.ComplexType):
+        source_elem = ir.ComplexType(source).element_type
+        real = complex_dialect.ReOp(element).result
+        if isinstance(target, ir.ComplexType):
+            target_elem = ir.ComplexType(target).element_type
+            imag = complex_dialect.ImOp(element).result
+            return complex_dialect.CreateOp(
+                target,
+                _cast_element_scalar(real, source_elem, target_elem),
+                _cast_element_scalar(imag, source_elem, target_elem),
+            ).result
+        if target == bool_type:
+            imag = complex_dialect.ImOp(element).result
+            return arith.OrIOp(
+                _cast_element_scalar(real, source_elem, bool_type),
+                _cast_element_scalar(imag, source_elem, bool_type),
+            ).result
+        return _cast_element_scalar(real, source_elem, target)
+
+    if isinstance(target, ir.ComplexType):
+        target_elem = ir.ComplexType(target).element_type
+        real = _cast_element_scalar(element, source, target_elem)
+        zero = arith.ConstantOp(
+            target_elem, ir.FloatAttr.get(target_elem, 0.0)
+        ).result
+        return complex_dialect.CreateOp(target, real, zero).result
+
+    if isinstance(source, ir.IntegerType) and source.is_unsigned:
+        signless_src = ir.IntegerType.get_signless(source.width)
+        bits = _integer_sign_cast(element, signless_src)
+        if _is_float_type(target):
+            return arith.UIToFPOp(target, bits).result
+        if target == bool_type:
+            zero = arith.ConstantOp(signless_src, 0).result
+            return arith.CmpIOp(arith.CmpIPredicate.ne, bits, zero).result
+        signless_dst = ir.IntegerType.get_signless(target.width)
+        if target.width < source.width:
+            bits = arith.TruncIOp(signless_dst, bits).result
+        elif target.width > source.width:
+            bits = arith.ExtUIOp(signless_dst, bits).result
+        return _integer_sign_cast(bits, target)
+
+    if isinstance(target, ir.IntegerType) and target.is_unsigned:
+        signless_dst = ir.IntegerType.get_signless(target.width)
+        if _is_float_type(source):
+            if target.width < 64:
+                wide = arith.FPToSIOp(
+                    ir.IntegerType.get_signless(64), element
+                ).result
+                bits = arith.TruncIOp(signless_dst, wide).result
+            else:
+                bits = arith.FPToUIOp(signless_dst, element).result
+            return _integer_sign_cast(bits, target)
+        if target.width < source.width:
+            bits = arith.TruncIOp(signless_dst, element).result
+        elif target.width > source.width:
+            extend = arith.ExtUIOp if source.width == 1 else arith.ExtSIOp
+            bits = extend(signless_dst, element).result
+        else:
+            bits = element
+        return _integer_sign_cast(bits, target)
+
+    source_int = isinstance(source, ir.IntegerType)
+    target_int = isinstance(target, ir.IntegerType)
+    if target == bool_type:
+        if source_int:
+            zero = arith.ConstantOp(source, 0).result
+            return arith.CmpIOp(arith.CmpIPredicate.ne, element, zero).result
+        zero = arith.ConstantOp(source, ir.FloatAttr.get(source, 0.0)).result
+        return arith.CmpFOp(arith.CmpFPredicate.UNE, element, zero).result
+    if source_int and target_int:
+        if source.width > target.width:
+            return arith.TruncIOp(target, element).result
+        extend = arith.ExtUIOp if source == bool_type else arith.ExtSIOp
+        return extend(target, element).result
+    if source_int:
+        op_cls = arith.UIToFPOp if source == bool_type else arith.SIToFPOp
+        return op_cls(target, element).result
+    if target_int:
+        if target.width < 32:
+            wide = arith.FPToSIOp(
+                ir.IntegerType.get_signless(32), element
+            ).result
+            return arith.TruncIOp(target, wide).result
+        return arith.FPToSIOp(target, element).result
+
+    float_width = {"f16": 16, "bf16": 16, "f32": 32, "f64": 64}
+    source_width = float_width[str(source)]
+    target_width = float_width[str(target)]
+    if source_width == target_width:
+        widened = arith.ExtFOp(ir.F32Type.get(), element).result
+        return arith.TruncFOp(target, widened).result
+    op_cls = arith.ExtFOp if source_width < target_width else arith.TruncFOp
+    return op_cls(target, element).result
+
+
 def _unsigned_cast(value, target):
     source = ir.RankedTensorType(value.type).element_type
     if source == target:
         return value
-
-    def convert(element):
-        if isinstance(source, ir.ComplexType) or isinstance(
-            target, ir.ComplexType
-        ):
-            raise NotImplementedError(
-                "casting between complex and unsigned tensors"
-            )
-        if isinstance(source, ir.FloatType):
-            if target.width == 8:
-                # Use a wider signed intermediate so narrowing wraps to a byte.
-                wide = arith.FPToSIOp(ir.IntegerType.get_signless(64), element)
-                bits = arith.TruncIOp(
-                    ir.IntegerType.get_signless(8), wide
-                ).result
-            else:
-                bits = arith.FPToUIOp(
-                    ir.IntegerType.get_signless(64), element
-                ).result
-            return _integer_sign_cast(bits, target)
-
-        bits = _integer_sign_cast(
-            element, ir.IntegerType.get_signless(source.width)
-        )
-        if isinstance(target, ir.FloatType):
-            return arith.UIToFPOp(target, bits).result
-        out = ir.IntegerType.get_signless(target.width)
-        if target.width == 1:
-            return arith.CmpIOp(
-                arith.CmpIPredicate.ne, bits, arith.ConstantOp(bits.type, 0)
-            ).result
-        if target.width < source.width:
-            bits = arith.TruncIOp(out, bits).result
-        elif target.width > source.width:
-            extend = (
-                arith.ExtUIOp
-                if source.is_unsigned or source.width == 1
-                else arith.ExtSIOp
-            )
-            bits = extend(out, bits).result
-        return _integer_sign_cast(bits, target)
-
-    return _map_elements(value, target, convert)
+    return _map_elements(
+        value, target, lambda elem: _cast_element_scalar(elem, source, target)
+    )
 
 
 def convert_element_type_op(node: ConvertElementTypeOp, symbol_table):
@@ -2876,6 +3042,8 @@ def convert_element_type_op(node: ConvertElementTypeOp, symbol_table):
     `cast` operation.
     """
     input_tensor = symbol_table.get((str(node.args[0]), 0))
+    if input_tensor is None:
+        return None
     input_type = ir.RankedTensorType(input_tensor.type).element_type
     dtype = (
         node.args[1]
@@ -2883,8 +3051,16 @@ def convert_element_type_op(node: ConvertElementTypeOp, symbol_table):
         else node.tensor_meta["dtype"]
     )
     to_cast_type = mlir_element_type_get(dtype)
-    if _is_unsigned_integer_type(input_type) or _is_unsigned_integer_type(
-        to_cast_type
+    if input_type == to_cast_type:
+        return input_tensor
+    if (
+        _is_unsigned_integer_type(input_type)
+        or _is_unsigned_integer_type(to_cast_type)
+        or isinstance(input_type, ir.ComplexType)
+        or isinstance(to_cast_type, ir.ComplexType)
+        or str(input_type) == "i16"
+        or str(to_cast_type) == "i16"
+        or {str(input_type), str(to_cast_type)} == {"f16", "bf16"}
     ):
         return _unsigned_cast(input_tensor, to_cast_type)
     output_shape = list(node.tensor_meta["shape"])
@@ -3284,77 +3460,69 @@ def embedding_op(node: EmbeddingOp, symbol_table):
     return op
 
 
-def expand_op(node: ExpandOp, symbol_table) -> ir.Operation:
-    """
-    Import the expand operation.
-    From buddy graph ir's `ExpandOp` operator to MLIR TOSA `add` operation.
+def _broadcast_tensor_without_arith(
+    source: ir.Value, shape: list[int]
+) -> ir.Value:
+    input_type = ir.RankedTensorType(source.type)
+    origin = list(input_type.shape)
+    if origin == shape:
+        return source
+    rank = len(shape)
+    offset = rank - len(origin)
+    if offset < 0 or any(size < 0 for size in (*origin, *shape)):
+        raise NotImplementedError("expand requires compatible static shapes")
+    expressions = []
+    for axis, size in enumerate(origin, offset):
+        if size == shape[axis]:
+            expression = ir.AffineDimExpr.get(axis)
+        elif size == 1:
+            expression = ir.AffineConstantExpr.get(0)
+        else:
+            raise ValueError("expand cannot change a nonsingleton axis")
+        expressions.append(expression)
+    element = input_type.element_type
+    output = tensor.EmptyOp(shape, element).result
+    if 0 in shape:
+        return output
+    maps = [
+        ir.AffineMap.get(rank, 0, expressions),
+        ir.AffineMap.get_identity(rank),
+    ]
+    operation = linalg.GenericOp(
+        [output.type],
+        [source],
+        [output],
+        ir.ArrayAttr.get([ir.AffineMapAttr.get(mapping) for mapping in maps]),
+        ir.ArrayAttr.get(
+            [ir.Attribute.parse("#linalg.iterator_type<parallel>")] * rank
+        ),
+    )
+    block = ir.Block.create_at_start(operation.region, [element, element])
+    with ir.InsertionPoint(block):
+        linalg.YieldOp([block.arguments[0]])
+    return operation.result
 
-    Note: This conversion is implemented using the broadcast machanism of TOSA
-          `add` operation. We allocate a tensor with the shape to expand and
-          elements in this tensor is all zero. Then we add the original tensor
-          to this all-zero tensor. After the applying the broadcasting, we get
-          the result.
-    """
+
+def expand_op(node: ExpandOp, symbol_table) -> ir.Operation:
+    """Broadcast a tensor by reading its elements without arithmetic."""
     to_expand_tensor = symbol_table.get((str(node.args[0]), 0))
     if to_expand_tensor is None:
-        return
-
+        return None
     original_size = list(ir.RankedTensorType(to_expand_tensor.type).shape)
     new_size = list(node.args[1])
-    result_element_type = ir.RankedTensorType(
-        to_expand_tensor.type
-    ).element_type
-
-    if result_element_type in (
-        ir.IntegerType.get_signless(1),
-        ir.IntegerType.get_signless(64),
-    ):
-        element = ir.IntegerAttr.get(result_element_type, 0)
-    elif (
-        result_element_type == ir.F32Type.get()
-        or result_element_type == ir.F16Type.get()
-        or result_element_type == ir.BF16Type.get()
-    ):
-        element = ir.FloatAttr.get(result_element_type, 0.0)
-    else:
-        raise NotImplementedError("Unsupported element type!")
-
-    # `aten.expand` aligns shapes from the right and may add leading dimensions.
-    if len(original_size) < len(new_size):
-        padded_original_size = [1] * (
-            len(new_size) - len(original_size)
-        ) + original_size
-    elif len(original_size) > len(new_size):
+    if len(original_size) > len(new_size):
         raise ValueError(
             f"expand_op: invalid target rank {len(new_size)} "
             f"for input rank {len(original_size)}"
         )
-    else:
-        padded_original_size = original_size
-
-    input_for_add = to_expand_tensor
-    if original_size != padded_original_size:
-        input_for_add = tosa.ReshapeOp(
-            to_expand_tensor,
-            _create_shape_operand(padded_original_size),
-        ).result
-
-    expanded_size: list[int] = []
-    for dim, size in zip(padded_original_size, new_size):
-        expanded_size.append(dim if size == -1 else int(size))
-
-    if padded_original_size == expanded_size:
-        return input_for_add
-
-    new_size_tensor_type = ir.RankedTensorType.get(
-        expanded_size, result_element_type
-    )
-    new_size_attr = ir.DenseElementsAttr.get_splat(
-        new_size_tensor_type, element
-    )
-    new_size_tensor = tosa.ConstOp(new_size_attr).results[0]
-    op = _gen_arith_binary_op(input_for_add, new_size_tensor, tosa.AddOp)
-    return op
+    padded_original_size = [1] * (
+        len(new_size) - len(original_size)
+    ) + original_size
+    expanded_size = [
+        dim if size == -1 else int(size)
+        for dim, size in zip(padded_original_size, new_size)
+    ]
+    return _broadcast_tensor_without_arith(to_expand_tensor, expanded_size)
 
 
 def sum_op(node: SumDimOp, symbol_table):
@@ -4941,30 +5109,8 @@ def le_op(
     output_shape = list(node.tensor_meta["shape"])
     input_dtype = ir.RankedTensorType(input1.type).element_type
 
-    def broadcast_tensor(tensor, target_shape):
-        if list(ir.RankedTensorType(tensor.type).shape) == target_shape:
-            return tensor
-
-        if input_dtype in (
-            ir.IntegerType.get_signless(1),
-            ir.IntegerType.get_signless(64),
-        ):
-            element = ir.IntegerAttr.get(input_dtype, 0)
-        elif input_dtype in (ir.F32Type.get(), ir.F16Type.get()):
-            element = ir.FloatAttr.get(input_dtype, 0.0)
-        else:
-            raise NotImplementedError("Unsupported element type!")
-
-        new_tensor_type = ir.RankedTensorType.get(target_shape, input_dtype)
-        new_tensor_attr = ir.DenseElementsAttr.get_splat(
-            new_tensor_type, element
-        )
-        zero_tensor = tosa.ConstOp(new_tensor_attr).results[0]
-
-        return _gen_arith_binary_op(tensor, zero_tensor, tosa.AddOp)
-
-    input1 = broadcast_tensor(input1, output_shape)
-    input2 = broadcast_tensor(input2, output_shape)
+    input1 = _broadcast_tensor_without_arith(input1, output_shape)
+    input2 = _broadcast_tensor_without_arith(input2, output_shape)
 
     # PyTorch integer tensors are signed; MLIR uses signless integer types, so we
     # must pick signed predicates to match PyTorch semantics.
@@ -5655,19 +5801,7 @@ def pow_tensor_tensor_op(node: PowTensorTensorOp, symbol_table):
     """
     input1 = symbol_table.get((str(node.args[0]), 0), node.args[0])
     input2 = symbol_table.get((str(node.args[1]), 0), node.args[1])
-    input1, input2 = _normalize_binary_operator_args(input1, input2)
-
-    input1_shape = list(ir.RankedTensorType(input1.type).shape)
-    input2_shape = list(ir.RankedTensorType(input2.type).shape)
-    input_dtype = ir.RankedTensorType(input1.type).element_type
-
-    # Compute broadcast shape
-    output_shape = []
-    for s1, s2 in zip(input1_shape, input2_shape):
-        output_shape.append(max(s1, s2))
-    result_type = ir.RankedTensorType.get(output_shape, input_dtype)
-
-    return tosa.PowOp(result_type, input1, input2)
+    return _gen_arith_binary_op(input1, input2, tosa.PowOp)
 
 
 def softplus_op(node: SoftplusOp, symbol_table):
@@ -6971,7 +7105,7 @@ def std_default_op(node: StdDefaultOp, symbol_table):
     ).result
 
     squared = tosa.MulOp(
-        ir.RankedTensorType.get(input_shape, input_dtype), diff, diff
+        ir.RankedTensorType.get(input_shape, input_dtype), diff, diff, shift
     ).result
 
     # Sum of squared differences
@@ -7050,7 +7184,7 @@ def std_dim_op(node: StdDimOp, symbol_table):
     ).result
 
     squared = tosa.MulOp(
-        ir.RankedTensorType.get(input_shape, input_dtype), diff, diff
+        ir.RankedTensorType.get(input_shape, input_dtype), diff, diff, shift
     ).result
 
     # Sum of squared differences
@@ -7135,7 +7269,7 @@ def std_correction_op(node: StdCorrectionOp, symbol_table):
     ).result
 
     squared = tosa.MulOp(
-        ir.RankedTensorType.get(input_shape, input_dtype), diff, diff
+        ir.RankedTensorType.get(input_shape, input_dtype), diff, diff, shift
     ).result
 
     # Sum of squared differences
@@ -7270,61 +7404,39 @@ def norm_scalar_op(node: NormScalarOp, symbol_table):
     abs_input = tosa.AbsOp(
         ir.RankedTensorType.get(input_shape, input_dtype), input1
     ).result
+    shift = _create_mul_shift_operand()
+    output_shape = list(node.tensor_meta["shape"])
 
-    if p == 2.0:
-        # L2 norm: sqrt(sum(x^2))
-        squared = tosa.MulOp(
-            ir.RankedTensorType.get(input_shape, input_dtype),
-            abs_input,
-            abs_input,
-        ).result
-
-        # Sum over all dimensions
-        result = squared
-        for axis in range(len(input_shape) - 1, -1, -1):
-            axis_attr = ir.IntegerAttr.get(
-                ir.IntegerType.get_signless(32), axis
-            )
-            result = tosa.ReduceSumOp(result, axis_attr).results[0]
-
-        # sqrt
-        return tosa.ReciprocalOp(
-            ir.RankedTensorType.get([], input_dtype),
-            tosa.RsqrtOp(
-                ir.RankedTensorType.get([], input_dtype), result
-            ).result,
-        ).result
-    elif p == 1.0:
-        # L1 norm: sum(|x|)
+    if p == 1.0:
         result = abs_input
         for axis in range(len(input_shape) - 1, -1, -1):
             axis_attr = ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(32), axis
             )
             result = tosa.ReduceSumOp(result, axis_attr).results[0]
-        return result
     else:
-        # General p-norm using approximation: exp(1/p * log(sum(exp(p * log(|x|)))))
-        # For now, default to L2 norm
         squared = tosa.MulOp(
             ir.RankedTensorType.get(input_shape, input_dtype),
             abs_input,
             abs_input,
+            shift,
         ).result
-
         result = squared
         for axis in range(len(input_shape) - 1, -1, -1):
             axis_attr = ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(32), axis
             )
             result = tosa.ReduceSumOp(result, axis_attr).results[0]
-
-        return tosa.ReciprocalOp(
-            ir.RankedTensorType.get([], input_dtype),
-            tosa.RsqrtOp(
-                ir.RankedTensorType.get([], input_dtype), result
-            ).result,
+        red_type = ir.RankedTensorType(result.type)
+        result = tosa.ReciprocalOp(
+            red_type, tosa.RsqrtOp(red_type, result).result
         ).result
+
+    if list(ir.RankedTensorType(result.type).shape) != output_shape:
+        result = tosa.ReshapeOp(
+            result, _create_shape_operand(output_shape)
+        ).result
+    return result
 
 
 def norm_scalar_opt_dim_op(node: NormScalarOptDimOp, symbol_table):
@@ -7340,7 +7452,6 @@ def norm_scalar_opt_dim_op(node: NormScalarOptDimOp, symbol_table):
         else 2.0
     )
     dim = node.args[2] if len(node.args) > 2 else None
-    keepdim = node.args[3] if len(node.args) > 3 else False
 
     input_shape = list(ir.RankedTensorType(input1.type).shape)
     input_dtype = ir.RankedTensorType(input1.type).element_type
@@ -7356,60 +7467,39 @@ def norm_scalar_opt_dim_op(node: NormScalarOptDimOp, symbol_table):
     abs_input = tosa.AbsOp(
         ir.RankedTensorType.get(input_shape, input_dtype), input1
     ).result
+    shift = _create_mul_shift_operand()
+    output_shape = list(node.tensor_meta["shape"])
 
-    if p == 2.0:
-        # L2 norm: sqrt(sum(x^2))
-        squared = tosa.MulOp(
-            ir.RankedTensorType.get(input_shape, input_dtype),
-            abs_input,
-            abs_input,
-        ).result
-
-        result = squared
-        for axis in sorted(dim, reverse=True):
-            axis_attr = ir.IntegerAttr.get(
-                ir.IntegerType.get_signless(32), axis
-            )
-            result = tosa.ReduceSumOp(result, axis_attr).results[0]
-
-        result_shape = list(ir.RankedTensorType(result.type).shape)
-        return tosa.ReciprocalOp(
-            ir.RankedTensorType.get(result_shape, input_dtype),
-            tosa.RsqrtOp(
-                ir.RankedTensorType.get(result_shape, input_dtype), result
-            ).result,
-        ).result
-    elif p == 1.0:
-        # L1 norm: sum(|x|)
+    if p == 1.0:
         result = abs_input
         for axis in sorted(dim, reverse=True):
             axis_attr = ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(32), axis
             )
             result = tosa.ReduceSumOp(result, axis_attr).results[0]
-        return result
     else:
-        # Default to L2 norm
         squared = tosa.MulOp(
             ir.RankedTensorType.get(input_shape, input_dtype),
             abs_input,
             abs_input,
+            shift,
         ).result
-
         result = squared
         for axis in sorted(dim, reverse=True):
             axis_attr = ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(32), axis
             )
             result = tosa.ReduceSumOp(result, axis_attr).results[0]
-
-        result_shape = list(ir.RankedTensorType(result.type).shape)
-        return tosa.ReciprocalOp(
-            ir.RankedTensorType.get(result_shape, input_dtype),
-            tosa.RsqrtOp(
-                ir.RankedTensorType.get(result_shape, input_dtype), result
-            ).result,
+        red_type = ir.RankedTensorType(result.type)
+        result = tosa.ReciprocalOp(
+            red_type, tosa.RsqrtOp(red_type, result).result
         ).result
+
+    if list(ir.RankedTensorType(result.type).shape) != output_shape:
+        result = tosa.ReshapeOp(
+            result, _create_shape_operand(output_shape)
+        ).result
+    return result
 
 
 def var_default_op(node: VarDefaultOp, symbol_table):
@@ -7451,7 +7541,7 @@ def var_default_op(node: VarDefaultOp, symbol_table):
     ).result
 
     squared = tosa.MulOp(
-        ir.RankedTensorType.get(input_shape, input_dtype), diff, diff
+        ir.RankedTensorType.get(input_shape, input_dtype), diff, diff, shift
     ).result
 
     # Sum of squared differences
@@ -7524,17 +7614,19 @@ def native_group_norm_op(node: NativeGroupNormOp, symbol_table):
     sum_result = tosa.ReduceSumOp(reshaped_input, axis_attr).results[0]
 
     # mean = sum / group_size
-    divisor_attr = ir.DenseElementsAttr.get(
-        memoryview(array.array("f", [1.0 / group_size])),
-        type=ir.RankedTensorType.get([], input_dtype),
+    shift = _create_mul_shift_operand()
+    divisor_tensor = splat_tensor_value(
+        [1, 1, 1],
+        input_dtype,
+        ir.FloatAttr.get(input_dtype, 1.0 / float(group_size)),
     )
-    divisor_tensor = tosa.ConstOp(divisor_attr).result
 
     mean_shape = [N, group, 1]
     mean_result = tosa.MulOp(
         ir.RankedTensorType.get(mean_shape, input_dtype),
         sum_result,
         divisor_tensor,
+        shift,
     ).result
 
     # Compute (x - mean)
@@ -7546,7 +7638,10 @@ def native_group_norm_op(node: NativeGroupNormOp, symbol_table):
 
     # Compute (x - mean)^2
     squared = tosa.MulOp(
-        ir.RankedTensorType.get([N, group, group_size], input_dtype), diff, diff
+        ir.RankedTensorType.get([N, group, group_size], input_dtype),
+        diff,
+        diff,
+        shift,
     ).result
 
     # Sum of squared differences
@@ -7557,14 +7652,13 @@ def native_group_norm_op(node: NativeGroupNormOp, symbol_table):
         ir.RankedTensorType.get(mean_shape, input_dtype),
         var_sum,
         divisor_tensor,
+        shift,
     ).result
 
     # Add epsilon
-    eps_attr = ir.DenseElementsAttr.get(
-        memoryview(array.array("f", [eps])),
-        type=ir.RankedTensorType.get([], input_dtype),
+    eps_tensor = splat_tensor_value(
+        [1, 1, 1], input_dtype, ir.FloatAttr.get(input_dtype, float(eps))
     )
-    eps_tensor = tosa.ConstOp(eps_attr).result
 
     var_plus_eps = tosa.AddOp(
         ir.RankedTensorType.get(mean_shape, input_dtype), variance, eps_tensor
@@ -7580,6 +7674,7 @@ def native_group_norm_op(node: NativeGroupNormOp, symbol_table):
         ir.RankedTensorType.get([N, group, group_size], input_dtype),
         diff,
         rsqrt_result,
+        shift,
     ).result
 
     # Reshape back to original shape
@@ -7599,6 +7694,7 @@ def native_group_norm_op(node: NativeGroupNormOp, symbol_table):
             ir.RankedTensorType.get(input_shape, input_dtype),
             output,
             weight_reshaped,
+            shift,
         ).result
 
     if bias is not None:
@@ -7678,6 +7774,7 @@ def native_batch_norm_legit_op(node, symbol_table):
     spatial_size = 1
     for d in spatial_dims:
         spatial_size *= d
+    shift = _create_mul_shift_operand()
 
     if not training and running_mean is not None and running_var is not None:
         # Inference mode: use running statistics
@@ -7702,15 +7799,12 @@ def native_batch_norm_legit_op(node, symbol_table):
             mean_broadcast,
         ).result
 
-        # var + eps - reshape eps to same rank for TOSA compatibility
-        eps_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [eps])),
-            type=ir.RankedTensorType.get([1], input_dtype),
+        # var + eps - splat eps to same rank for TOSA compatibility
+        eps_broadcast = splat_tensor_value(
+            scalar_broadcast_shape,
+            input_dtype,
+            ir.FloatAttr.get(input_dtype, float(eps)),
         )
-        eps_tensor = tosa.ConstOp(eps_attr).result
-        eps_broadcast = tosa.ReshapeOp(
-            eps_tensor, _create_shape_operand(scalar_broadcast_shape)
-        ).result
 
         var_plus_eps = tosa.AddOp(
             ir.RankedTensorType.get(broadcast_shape, input_dtype),
@@ -7725,7 +7819,10 @@ def native_batch_norm_legit_op(node, symbol_table):
 
         # normalized = (input - mean) * invstd
         normalized = tosa.MulOp(
-            ir.RankedTensorType.get(input_shape, input_dtype), centered, invstd
+            ir.RankedTensorType.get(input_shape, input_dtype),
+            centered,
+            invstd,
+            shift,
         ).result
 
         output = normalized
@@ -7739,6 +7836,7 @@ def native_batch_norm_legit_op(node, symbol_table):
                 ir.RankedTensorType.get(input_shape, input_dtype),
                 output,
                 weight_broadcast,
+                shift,
             ).result
 
         # Apply bias (beta)
@@ -7779,21 +7877,19 @@ def native_batch_norm_legit_op(node, symbol_table):
         0
     ]  # (1, C, 1)
 
-    # mean = sum / (N * spatial_size) - reshape divisor for TOSA compatibility
+    # mean = sum / (N * spatial_size)
     divisor = N * spatial_size
-    divisor_attr = ir.DenseElementsAttr.get(
-        memoryview(array.array("f", [1.0 / divisor])),
-        type=ir.RankedTensorType.get([1], input_dtype),
+    divisor_3d = splat_tensor_value(
+        [1, 1, 1],
+        input_dtype,
+        ir.FloatAttr.get(input_dtype, 1.0 / float(divisor)),
     )
-    divisor_tensor = tosa.ConstOp(divisor_attr).result
-    divisor_3d = tosa.ReshapeOp(
-        divisor_tensor, _create_shape_operand([1, 1, 1])
-    ).result
 
     mean_3d = tosa.MulOp(
         ir.RankedTensorType.get([1, C, 1], input_dtype),
         batch_spatial_sum,
         divisor_3d,
+        shift,
     ).result
 
     # (x - mean)
@@ -7805,7 +7901,10 @@ def native_batch_norm_legit_op(node, symbol_table):
 
     # (x - mean)^2
     squared = tosa.MulOp(
-        ir.RankedTensorType.get([N, C, spatial_size], input_dtype), diff, diff
+        ir.RankedTensorType.get([N, C, spatial_size], input_dtype),
+        diff,
+        diff,
+        shift,
     ).result
 
     # sum of squared
@@ -7821,15 +7920,13 @@ def native_batch_norm_legit_op(node, symbol_table):
         ir.RankedTensorType.get([1, C, 1], input_dtype),
         sq_batch_sum,
         divisor_3d,
+        shift,
     ).result
 
-    # var + eps - reshape eps for TOSA compatibility
-    eps_attr = ir.DenseElementsAttr.get(
-        memoryview(array.array("f", [eps])),
-        type=ir.RankedTensorType.get([1], input_dtype),
+    # var + eps
+    eps_3d = splat_tensor_value(
+        [1, 1, 1], input_dtype, ir.FloatAttr.get(input_dtype, float(eps))
     )
-    eps_tensor = tosa.ConstOp(eps_attr).result
-    eps_3d = tosa.ReshapeOp(eps_tensor, divisor_3d_shape_operand).result
 
     var_plus_eps = tosa.AddOp(
         ir.RankedTensorType.get([1, C, 1], input_dtype), var_3d, eps_3d
@@ -8182,110 +8279,34 @@ def native_dropout_op(node: NativeDropoutOp, symbol_table):
     input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
     input_dtype = ir.RankedTensorType(input_tensor.type).element_type
 
-    if not train or p == 0.0:
-        # During inference or when p=0, return identity
-        # Mask should be all True (all elements kept)
-        ones_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [1.0])),
-            type=ir.RankedTensorType.get([], input_dtype),
-        )
-        ones_tensor = tosa.ConstOp(ones_attr).result
+    if 0 in input_shape:
+        # ATen eager returns an empty mask with the input dtype for empty
+        # inputs; use tensor.empty because TOSA 1.0 rejects zero-extent tensors.
+        empty = tensor.EmptyOp(input_shape, input_dtype).result
+        return empty, empty
 
-        # Create mask of all True values
-        mask_shape = input_shape
-        bool_type = ir.IntegerType.get_signless(1)
-
-        # For inference, output = input and mask = all True
-        # Create a tensor of True values using greater_equal with zeros
-        zero_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0])),
-            type=ir.RankedTensorType.get([], input_dtype),
-        )
-        zero_tensor = tosa.ConstOp(zero_attr).result
-
-        # mask = (ones >= zeros) = True for all elements
-        mask = tosa.GreaterEqualOp(
-            ir.RankedTensorType.get(mask_shape, bool_type),
-            input_tensor,
-            input_tensor,  # x >= x is always true
-        ).result
-
-        output = tosa.IdentityOp(
-            ir.RankedTensorType.get(input_shape, input_dtype), input_tensor
-        ).result
-        return output, mask
-
-    if p == 1.0:
-        # All elements dropped - return zeros
-        zero_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0])),
-            type=ir.RankedTensorType.get([], input_dtype),
-        )
-        zero_tensor = tosa.ConstOp(zero_attr).result
-
-        shift = _create_mul_shift_operand()
-        output = tosa.MulOp(
-            ir.RankedTensorType.get(input_shape, input_dtype),
-            input_tensor,
-            zero_tensor,
-            shift,
-        ).result
-
-        # Mask should be all False
-        bool_type = ir.IntegerType.get_signless(1)
-        zero_const = tosa.ConstOp(
-            ir.DenseElementsAttr.get(
-                memoryview(array.array("f", [1.0])),
-                type=ir.RankedTensorType.get([], input_dtype),
-            )
-        ).result
-        neg_const = tosa.ConstOp(
-            ir.DenseElementsAttr.get(
-                memoryview(array.array("f", [-1.0])),
-                type=ir.RankedTensorType.get([], input_dtype),
-            )
-        ).result
-        # 1.0 > 1.0 is False
-        mask = tosa.GreaterOp(
-            ir.RankedTensorType.get(input_shape, bool_type),
-            zero_const,
-            zero_const,
-        ).result
-
-        return output, mask
-
-    # For training with 0 < p < 1:
-    # Generate random mask and apply scaling
-    # Note: TOSA doesn't have native random generation, so we use a deterministic
-    # approximation based on the input values. For proper training, this should
-    # be handled differently in the runtime.
-
-    # Scale factor = 1 / (1 - p)
-    scale = 1.0 / (1.0 - p)
-    scale_attr = ir.DenseElementsAttr.get(
-        memoryview(array.array("f", [scale])),
-        type=ir.RankedTensorType.get([], input_dtype),
-    )
-    scale_tensor = tosa.ConstOp(scale_attr).result
-
-    # For now, we create a simple pass-through with scaling
-    # In a real implementation, this would use random number generation
-    shift = _create_mul_shift_operand()
-    output = tosa.MulOp(
-        ir.RankedTensorType.get(input_shape, input_dtype),
-        input_tensor,
-        scale_tensor,
-        shift,
-    ).result
-
-    # Create mask as all True (simplified - real dropout needs random mask)
     bool_type = ir.IntegerType.get_signless(1)
-    mask = tosa.GreaterEqualOp(
-        ir.RankedTensorType.get(input_shape, bool_type),
-        input_tensor,
-        input_tensor,
-    ).result
+    if not train or p in (0.0, 1.0):
+        keep = not train or p == 0.0
+        mask = splat_tensor_value(input_shape, bool_type, ir.BoolAttr.get(keep))
+        if keep:
+            output = tosa.IdentityOp(input_tensor.type, input_tensor).result
+            return output, mask
 
+        # Multiplication preserves native NaN and signed-zero semantics.
+        zero = splat_tensor_value(
+            input_shape, input_dtype, ir.FloatAttr.get(input_dtype, 0.0)
+        )
+        output = arith.MulFOp(input_tensor, zero).result
+        return output, mask
+
+    # Deterministic scaled pass-through for standalone TOSA lowering when 0 < p < 1.
+    scale = 1.0 / (1.0 - float(p))
+    scale_tensor = splat_tensor_value(
+        input_shape, input_dtype, ir.FloatAttr.get(input_dtype, scale)
+    )
+    output = arith.MulFOp(input_tensor, scale_tensor).result
+    mask = splat_tensor_value(input_shape, bool_type, ir.BoolAttr.get(True))
     return output, mask
 
 
@@ -8788,6 +8809,25 @@ def col2im_op(node, symbol_table):
     return tosa.ReshapeOp(input_tensor, new_shape_operand)
 
 
+def _scale_tensor_by_scalar(
+    value: ir.Value,
+    scale,
+    shape: list[int],
+    dtype: ir.Type,
+) -> ir.Value:
+    if scale == 1:
+        return value
+    if _is_float_type(dtype):
+        scale_tensor = splat_tensor_value(
+            shape, dtype, ir.FloatAttr.get(dtype, float(scale))
+        )
+        return arith.MulFOp(value, scale_tensor).result
+    scale_tensor = splat_tensor_value(
+        shape, dtype, ir.IntegerAttr.get(dtype, int(scale))
+    )
+    return arith.MulIOp(value, scale_tensor).result
+
+
 def baddbmm_op(node: BaddbmmOp, symbol_table):
     """
     Import the baddbmm operation.
@@ -8799,8 +8839,8 @@ def baddbmm_op(node: BaddbmmOp, symbol_table):
     input_tensor = symbol_table.get((str(node.args[0]), 0))
     batch1 = symbol_table.get((str(node.args[1]), 0))
     batch2 = symbol_table.get((str(node.args[2]), 0))
-    beta = node.kwargs.get("beta", 1.0) if node.kwargs else 1.0
-    alpha = node.kwargs.get("alpha", 1.0) if node.kwargs else 1.0
+    beta = _argument(node, 3, "beta", 1.0)
+    alpha = _argument(node, 4, "alpha", 1.0)
 
     input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
     input_dtype = ir.RankedTensorType(input_tensor.type).element_type
@@ -8819,35 +8859,24 @@ def baddbmm_op(node: BaddbmmOp, symbol_table):
         result_type, batch1, batch2, a_zp, b_zp
     ).result
 
-    # Scale by alpha if not 1
-    if alpha != 1.0:
-        alpha_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [alpha])),
-            type=ir.RankedTensorType.get([], input_dtype),
-        )
-        alpha_tensor = tosa.ConstOp(alpha_attr).result
-        matmul_result = tosa.MulOp(
-            result_type, matmul_result, alpha_tensor
+    matmul_result = _scale_tensor_by_scalar(
+        matmul_result, alpha, result_shape, input_dtype
+    )
+    if beta == 0:
+        return matmul_result
+
+    input_scaled = _scale_tensor_by_scalar(
+        input_tensor, beta, input_shape, input_dtype
+    )
+    if len(input_shape) < len(result_shape):
+        aligned_shape = [1] * (
+            len(result_shape) - len(input_shape)
+        ) + input_shape
+        input_scaled = tosa.ReshapeOp(
+            input_scaled, _create_shape_operand(aligned_shape)
         ).result
 
-    # Scale input by beta if not 1
-    if beta != 1.0:
-        beta_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [beta])),
-            type=ir.RankedTensorType.get([], input_dtype),
-        )
-        beta_tensor = tosa.ConstOp(beta_attr).result
-        input_scaled = tosa.MulOp(
-            ir.RankedTensorType.get(input_shape, input_dtype),
-            input_tensor,
-            beta_tensor,
-        ).result
-    else:
-        input_scaled = input_tensor
-
-    # Add: beta * input + alpha * matmul_result
-    result = tosa.AddOp(result_type, input_scaled, matmul_result).result
-    return result
+    return tosa.AddOp(result_type, input_scaled, matmul_result).result
 
 
 def addbmm_op(node: AddbmmOp, symbol_table):
@@ -8861,8 +8890,8 @@ def addbmm_op(node: AddbmmOp, symbol_table):
     input_tensor = symbol_table.get((str(node.args[0]), 0))
     batch1 = symbol_table.get((str(node.args[1]), 0))
     batch2 = symbol_table.get((str(node.args[2]), 0))
-    beta = node.kwargs.get("beta", 1.0) if node.kwargs else 1.0
-    alpha = node.kwargs.get("alpha", 1.0) if node.kwargs else 1.0
+    beta = _argument(node, 3, "beta", 1.0)
+    alpha = _argument(node, 4, "alpha", 1.0)
 
     input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
     input_dtype = ir.RankedTensorType(input_tensor.type).element_type
@@ -8871,6 +8900,7 @@ def addbmm_op(node: AddbmmOp, symbol_table):
 
     batch, n_dim, _ = batch1_shape
     p_dim = batch2_shape[2]
+    result_shape = [n_dim, p_dim]
     bmm_type = ir.RankedTensorType.get([batch, n_dim, p_dim], input_dtype)
 
     a_zp = _create_zero_point_tensor(batch1)
@@ -8879,25 +8909,25 @@ def addbmm_op(node: AddbmmOp, symbol_table):
 
     reduce_axis = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
     reduced = tosa.ReduceSumOp(bmm_result, reduce_axis).results[0]
-    reduced = tosa.ReshapeOp(reduced, _create_shape_operand(input_shape)).result
+    reduced = tosa.ReshapeOp(
+        reduced, _create_shape_operand(result_shape)
+    ).result
 
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
-    scalar_type = ir.RankedTensorType.get([], input_dtype)
+    result_type = ir.RankedTensorType.get(result_shape, input_dtype)
+    reduced = _scale_tensor_by_scalar(reduced, alpha, result_shape, input_dtype)
+    if beta == 0:
+        return reduced
 
-    if alpha != 1.0:
-        alpha_attr = ir.DenseElementsAttr.get_splat(
-            scalar_type, _get_scalar_attr(input_dtype, float(alpha))
-        )
-        alpha_tensor = tosa.ConstOp(alpha_attr).result
-        reduced = tosa.MulOp(result_type, reduced, alpha_tensor).result
-
-    input_scaled = input_tensor
-    if beta != 1.0:
-        beta_attr = ir.DenseElementsAttr.get_splat(
-            scalar_type, _get_scalar_attr(input_dtype, float(beta))
-        )
-        beta_tensor = tosa.ConstOp(beta_attr).result
-        input_scaled = tosa.MulOp(result_type, input_tensor, beta_tensor).result
+    input_scaled = _scale_tensor_by_scalar(
+        input_tensor, beta, input_shape, input_dtype
+    )
+    if len(input_shape) < len(result_shape):
+        aligned_shape = [1] * (
+            len(result_shape) - len(input_shape)
+        ) + input_shape
+        input_scaled = tosa.ReshapeOp(
+            input_scaled, _create_shape_operand(aligned_shape)
+        ).result
 
     return tosa.AddOp(result_type, input_scaled, reduced).result
 
@@ -11643,6 +11673,7 @@ def native_group_norm_backward_op(
 
     channels_per_group = C_val // group
     group_size = channels_per_group * HxW
+    shift = _create_mul_shift_operand()
 
     results = []
 
@@ -11664,6 +11695,7 @@ def native_group_norm_backward_op(
                 ir.RankedTensorType.get(input_shape, input_dtype),
                 grad_out,
                 weight_reshaped,
+                shift,
             ).result
         else:
             scaled_grad = grad_out
@@ -11690,6 +11722,7 @@ def native_group_norm_backward_op(
             ir.RankedTensorType.get(reshaped_shape, input_dtype),
             input_reshaped,
             rstd_broadcast,
+            shift,
         ).result
 
         # Reshape back to original shape
@@ -11736,6 +11769,7 @@ def native_group_norm_backward_op(
             ir.RankedTensorType.get([N_val, group, group_size], input_dtype),
             centered,
             rstd_broadcast,
+            shift,
         ).result
 
         # Reshape back and multiply with grad_out
@@ -11747,6 +11781,7 @@ def native_group_norm_backward_op(
             ir.RankedTensorType.get(input_shape, input_dtype),
             grad_out,
             normalized_full,
+            shift,
         ).result
 
         # Sum over batch and spatial dimensions
@@ -11844,6 +11879,7 @@ def native_layer_norm_backward_op(
     batch_size = 1
     for s in batch_shape:
         batch_size *= s
+    shift = _create_mul_shift_operand()
 
     results = []
 
@@ -11860,6 +11896,7 @@ def native_layer_norm_backward_op(
                 ir.RankedTensorType.get(input_shape, input_dtype),
                 grad_out,
                 weight_reshaped,
+                shift,
             ).result
         else:
             scaled_grad = grad_out
@@ -11878,6 +11915,7 @@ def native_layer_norm_backward_op(
             ir.RankedTensorType.get(input_shape, input_dtype),
             scaled_grad,
             rstd_reshaped,
+            shift,
         ).result
 
         results.append(grad_input)
@@ -11914,6 +11952,7 @@ def native_layer_norm_backward_op(
             ir.RankedTensorType.get(input_shape, input_dtype),
             centered,
             rstd_reshaped,
+            shift,
         ).result
 
         # Multiply with grad_out
@@ -11921,6 +11960,7 @@ def native_layer_norm_backward_op(
             ir.RankedTensorType.get(input_shape, input_dtype),
             grad_out,
             normalized,
+            shift,
         ).result
 
         # Sum over batch dimensions
@@ -14425,7 +14465,9 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
 
 ops_registry = {
     "AddOp": add_op,
+    "AddCDivOp": addcdiv_op,
     "AddCMulOp": addcmul_op,
+    "FmaOp": fma_op,
     "MulOp": mul_op,
     "SubOp": sub_op,
     "SumDimOp": sum_op,
