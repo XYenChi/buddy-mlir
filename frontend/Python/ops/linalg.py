@@ -40,6 +40,12 @@ from buddy_mlir.dialects import (
 
 from ..graph import *
 from ..graph.graph import TensorDType
+from ._sym_metadata import (
+    sym_is_contiguous_op,
+    sym_numel_op,
+    sym_storage_offset_op,
+    sym_stride_op,
+)
 from .utils import *
 from .utils import _index, _loops
 
@@ -4430,7 +4436,7 @@ def sym_size_op(
     i64_type = ir.IntegerType.get_signless(64)
     size_i64 = arith.IndexCastOp(i64_type, size_index).result
     result_type = ir.RankedTensorType.get([], i64_type)
-    return tensor.FromElementsOp(result_type, size_i64)
+    return tensor.FromElementsOp(result_type, [size_i64])
 
 
 def gcd_op(
@@ -12849,6 +12855,10 @@ ops_registry = {
     "RandOp": rand_op,
     "RandnOp": randn_op,
     "SymSizeOp": sym_size_op,
+    "SymStrideOp": sym_stride_op,
+    "SymNumelOp": sym_numel_op,
+    "SymStorageOffsetOp": sym_storage_offset_op,
+    "SymIsContiguousOp": sym_is_contiguous_op,
     "NewEmptyStridedOp": new_empty_strided_op,
     "GcdOp": gcd_op,
     "IndexPutOp": index_put_op,

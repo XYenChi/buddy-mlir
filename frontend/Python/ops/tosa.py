@@ -275,6 +275,13 @@ from ._philox import (
     philox_randint,
     philox_uniform,
 )
+from ._sym_metadata import (
+    sym_is_contiguous_op,
+    sym_numel_op,
+    sym_size_op,
+    sym_storage_offset_op,
+    sym_stride_op,
+)
 from .utils import *
 from .utils import _index, _integer_sign_cast, _loops
 
@@ -8781,84 +8788,6 @@ def col2im_op(node, symbol_table):
     return tosa.ReshapeOp(input_tensor, new_shape_operand)
 
 
-def sym_size_op(node, symbol_table):
-    """
-    Import the sym_size operation.
-    From buddy graph ir's `SymSizeOp` operator to MLIR operations.
-    aten.sym_size(input, dim) -> SymInt
-
-    Returns the size of a tensor dimension as a symbolic integer.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    dim = node.args[1]
-
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-
-    # Return the size as a constant
-    size = input_shape[dim]
-    result_type = ir.RankedTensorType.get([], ir.IntegerType.get_signless(64))
-    size_attr = ir.DenseElementsAttr.get_splat(
-        result_type, ir.IntegerAttr.get(ir.IntegerType.get_signless(64), size)
-    )
-    return tosa.ConstOp(size_attr)
-
-
-def sym_stride_op(node, symbol_table):
-    """
-    Import the sym_stride operation.
-    Returns the stride of a tensor dimension as a symbolic integer.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-    dim = node.args[1]
-
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-
-    # Calculate stride (product of dimensions after dim)
-    stride = 1
-    for i in range(dim + 1, len(input_shape)):
-        stride *= input_shape[i]
-
-    result_type = ir.RankedTensorType.get([], ir.IntegerType.get_signless(64))
-    stride_attr = ir.DenseElementsAttr.get_splat(
-        result_type, ir.IntegerAttr.get(ir.IntegerType.get_signless(64), stride)
-    )
-    return tosa.ConstOp(stride_attr)
-
-
-def sym_numel_op(node, symbol_table):
-    """
-    Import the sym_numel operation.
-    Returns the number of elements in a tensor as a symbolic integer.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
-
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-
-    # Calculate total number of elements
-    numel = 1
-    for dim in input_shape:
-        numel *= dim
-
-    result_type = ir.RankedTensorType.get([], ir.IntegerType.get_signless(64))
-    numel_attr = ir.DenseElementsAttr.get_splat(
-        result_type, ir.IntegerAttr.get(ir.IntegerType.get_signless(64), numel)
-    )
-    return tosa.ConstOp(numel_attr)
-
-
-def sym_storage_offset_op(node, symbol_table):
-    """
-    Import the sym_storage_offset operation.
-    Returns the storage offset of a tensor (usually 0 for contiguous tensors).
-    """
-    # Storage offset is typically 0 for contiguous tensors
-    result_type = ir.RankedTensorType.get([], ir.IntegerType.get_signless(64))
-    offset_attr = ir.DenseElementsAttr.get_splat(
-        result_type, ir.IntegerAttr.get(ir.IntegerType.get_signless(64), 0)
-    )
-    return tosa.ConstOp(offset_attr)
-
-
 def baddbmm_op(node: BaddbmmOp, symbol_table):
     """
     Import the baddbmm operation.
@@ -14671,6 +14600,7 @@ ops_registry = {
     "SymStrideOp": sym_stride_op,
     "SymNumelOp": sym_numel_op,
     "SymStorageOffsetOp": sym_storage_offset_op,
+    "SymIsContiguousOp": sym_is_contiguous_op,
     # Batched matrix operations
     "BaddbmmOp": baddbmm_op,
     "AddbmmOp": addbmm_op,

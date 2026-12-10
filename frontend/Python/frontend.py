@@ -84,6 +84,147 @@ def _foreach_mm(self, mat2):
     return [torch.mm(left, right) for left, right in zip(self, mat2)]
 
 
+_SYM_METADATA_TARGETS = tuple(
+    op
+    for op in (
+        getattr(getattr(torch.ops.aten, "sym_size", None), "int", None),
+        getattr(getattr(torch.ops.aten, "sym_stride", None), "int", None),
+        getattr(getattr(torch.ops.aten, "sym_numel", None), "default", None),
+        getattr(
+            getattr(torch.ops.aten, "sym_storage_offset", None),
+            "default",
+            None,
+        ),
+        getattr(
+            getattr(torch.ops.aten, "sym_is_contiguous", None),
+            "default",
+            None,
+        ),
+    )
+    if op is not None
+)
+
+_BUDDY_SYM_HANDLERS_INSTALLED = False
+
+
+def _is_buddy_compiler_callable(obj) -> bool:
+    return bool(
+        getattr(obj, "_is_buddy_compiler_backend", False)
+        or getattr(
+            getattr(obj, "__self__", None), "_is_buddy_compiler_backend", False
+        )
+    )
+
+
+def _is_buddy_compiler_tx(tx) -> bool:
+    fn = getattr(getattr(tx, "output", None), "compiler_fn", None)
+    seen = set()
+    while fn is not None and id(fn) not in seen:
+        seen.add(id(fn))
+        if _is_buddy_compiler_callable(fn):
+            return True
+        for attr in ("compiler_fn", "backend", "__wrapped__"):
+            nxt = getattr(fn, attr, None)
+            if nxt is not None:
+                fn = nxt
+                break
+        else:
+            closure = getattr(fn, "__closure__", None) or ()
+            found = None
+            for cell in closure:
+                try:
+                    val = cell.cell_contents
+                except ValueError:
+                    continue
+                if _is_buddy_compiler_callable(val):
+                    return True
+                if callable(val) and id(val) not in seen:
+                    found = val
+            fn = found
+    return False
+
+
+def _install_buddy_sym_metadata_handlers() -> None:
+    global _BUDDY_SYM_HANDLERS_INSTALLED
+    if _BUDDY_SYM_HANDLERS_INSTALLED or not _SYM_METADATA_TARGETS:
+        return
+    with contextlib.suppress(Exception):
+        from torch._dynamo.guards import GuardBuilder, install_guard
+        from torch._dynamo.source import TensorProperty, TensorPropertySource
+        from torch._dynamo.utils import proxy_args_kwargs
+        from torch._dynamo.variables.builder import (
+            get_fake_value,
+            set_example_value,
+        )
+        from torch._dynamo.variables.tensor import (
+            SymNodeVariable,
+            TensorVariable,
+        )
+        from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
+
+        handlers = TorchInGraphFunctionVariable._get_handlers()
+        storage_offset_op = getattr(
+            getattr(torch.ops.aten, "sym_storage_offset", None),
+            "default",
+            None,
+        )
+
+        def _is_tensor_vt(vt) -> bool:
+            if hasattr(vt, "is_tensor"):
+                return bool(vt.is_tensor())
+            return isinstance(vt, TensorVariable)
+
+        def _make_handler(op_overload, orig_handler):
+            def _handler(self_, tx, *args, **kwargs):
+                if (
+                    not _is_buddy_compiler_tx(tx)
+                    or not args
+                    or not _is_tensor_vt(args[0])
+                ):
+                    return (
+                        orig_handler(self_, tx, *args, **kwargs)
+                        if orig_handler is not None
+                        else None
+                    )
+                source = getattr(args[0], "source", None)
+                if (
+                    op_overload is storage_offset_op
+                    and source is not None
+                    and (
+                        not hasattr(source, "subguards_allowed")
+                        or source.subguards_allowed()
+                    )
+                ):
+                    src = TensorPropertySource(
+                        source, TensorProperty.STORAGE_OFFSET
+                    )
+                    install_guard(src.make_guard(GuardBuilder.EQUALS_MATCH))
+                proxy = tx.output.create_proxy(
+                    "call_function",
+                    op_overload,
+                    *proxy_args_kwargs(args, kwargs),
+                )
+                sym_num = get_fake_value(proxy.node, tx)
+                tracer = tx.output.current_tracer
+                if isinstance(
+                    sym_num, (torch.SymInt, torch.SymFloat, torch.SymBool)
+                ) and hasattr(tracer, "track_produced_symints"):
+                    tracer.track_produced_symints(sym_num, proxy)
+                set_example_value(proxy.node, sym_num)
+                out = SymNodeVariable(proxy, sym_num)
+                if hasattr(tracer, "record_proxyable_vt"):
+                    tracer.record_proxyable_vt(out)
+                return out
+
+            return _handler
+
+        for op_overload in _SYM_METADATA_TARGETS:
+            handlers[op_overload] = _make_handler(
+                op_overload, handlers.get(op_overload)
+            )
+        _BUDDY_SYM_HANDLERS_INSTALLED = True
+
+
 class DynamoCompiler:
     """
     Dynamo Compiler is one of the frontends of Buddy Compiler.
@@ -94,6 +235,8 @@ class DynamoCompiler:
         imported_graphs: The imported graphs.
         imported_params: The imported parameters from the model.
     """
+
+    _is_buddy_compiler_backend = True
 
     def __init__(
         self,
@@ -136,6 +279,7 @@ class DynamoCompiler:
 
         """
         # Make custom dynamo compiler take effect.
+        _install_buddy_sym_metadata_handlers()
         dynamo.reset()
         dynamo.config.capture_scalar_outputs = capture_scalar_outputs
         # Initialize the attributes.
@@ -427,6 +571,7 @@ class DynamoCompiler:
             "sym_stride.int": SymStrideOp,
             "sym_numel.default": SymNumelOp,
             "sym_storage_offset.default": SymStorageOffsetOp,
+            "sym_is_contiguous.default": SymIsContiguousOp,
             "gelu.default": GeluOp,
             "flip.default": FlipOp,
             "leaky_relu.default": LeakyReluOp,
@@ -822,12 +967,12 @@ class DynamoCompiler:
             return value.shape, node_dtype
         if isinstance(value, np.generic):
             value = value.item()
+        if isinstance(value, (torch.SymBool, bool)):
+            return [], TensorDType.Bool
         if isinstance(value, (torch.SymInt, int)):
             return [], TensorDType.Int64
         if isinstance(value, (torch.SymFloat, float)):
             return [], TensorDType.Float32
-        if isinstance(value, (torch.SymBool, bool)):
-            return [], TensorDType.Bool
         return None
 
     def _resolve_call_function_node_name(self, target):
@@ -1040,41 +1185,144 @@ class DynamoCompiler:
             # scalar inputs and let Dynamo invalidate the graph on a new value.
             from torch.fx.experimental.symbolic_shapes import (
                 free_unbacked_symbols,
+                guard_bool,
                 guard_int,
             )
 
+            sym_metadata_inputs = {
+                n.args[0]
+                for n in _gm.graph.nodes
+                if n.op == "call_function"
+                and n.target in _SYM_METADATA_TARGETS
+                and n.args
+                and isinstance(n.args[0], torch.fx.Node)
+            }
+
+            def _try_concrete_int(val):
+                if isinstance(val, torch.SymInt):
+                    if free_unbacked_symbols(val):
+                        return None
+                    return guard_int(val)
+                return int(val)
+
+            def _populate_layout_meta(buddy_node, gm_node, runtime_val=None):
+                if gm_node not in sym_metadata_inputs:
+                    return
+                val = (
+                    runtime_val
+                    if isinstance(runtime_val, torch.Tensor)
+                    else gm_node.meta.get("val")
+                )
+                if not isinstance(val, torch.Tensor):
+                    val = gm_node.meta.get("example_value")
+                tm = gm_node.meta.get("tensor_meta")
+                if isinstance(val, torch.Tensor):
+                    strides = [_try_concrete_int(s) for s in val.stride()]
+                    if all(s is not None for s in strides):
+                        buddy_node._tensor_meta["stride"] = tuple(strides)
+                    offset = _try_concrete_int(val.storage_offset())
+                    if offset is not None:
+                        buddy_node._tensor_meta["storage_offset"] = offset
+                elif (
+                    tm is not None
+                    and hasattr(tm, "stride")
+                    and tm.stride is not None
+                ):
+                    strides = [_try_concrete_int(s) for s in tm.stride]
+                    if all(s is not None for s in strides):
+                        buddy_node._tensor_meta["stride"] = tuple(strides)
+                    buddy_node._tensor_meta.setdefault("storage_offset", 0)
+
+            def _scalar_output_caster(gm_node):
+                schema = getattr(gm_node.target, "_schema", None)
+                if (
+                    schema is not None
+                    and len(getattr(schema, "returns", ())) == 1
+                ):
+                    ret_type = str(schema.returns[0].type)
+                    if "SymBool" in ret_type or ret_type == "bool":
+                        return bool
+                    if "SymInt" in ret_type or ret_type == "int":
+                        return int
+                    return None
+                val = gm_node.meta.get("val")
+                if isinstance(val, (torch.SymBool, bool)):
+                    return bool
+                if isinstance(val, (torch.SymInt, int)):
+                    return int
+                return None
+
             placeholders = [n for n in _gm.graph.nodes if n.op == "placeholder"]
+            placeholder_values = dict(zip(placeholders, _inputs))
+            output = next(
+                node for node in _gm.graph.nodes if node.op == "output"
+            )
+            output_items = tuple(output.args[0])
+            output_node_set = {
+                item for item in output_items if isinstance(item, torch.fx.Node)
+            }
             scalar_positions = set()
-            specialized = {}
+            scalar_substitutions = {}
+            elided_scalar_nodes = set()
             for i, (node, value) in enumerate(zip(placeholders, _inputs)):
                 if isinstance(value, torch.SymInt):
                     scalar_positions.add(i)
+                    elided_scalar_nodes.add(node)
                     if node.users:
-                        specialized[node] = guard_int(value)
+                        scalar_substitutions[node] = guard_int(value)
+                elif isinstance(value, torch.SymBool):
+                    scalar_positions.add(i)
+                    elided_scalar_nodes.add(node)
+                    if node.users:
+                        scalar_substitutions[node] = guard_bool(value)
             for node in _gm.graph.nodes:
+                if node.op != "call_function":
+                    continue
                 value = node.meta.get("val")
-                if (
-                    node.op == "call_function"
-                    and isinstance(value, torch.SymInt)
-                    and not free_unbacked_symbols(value)
+                is_sym_metadata_output = (
+                    node.target in _SYM_METADATA_TARGETS
+                    and node in output_node_set
+                    and bool(node.args)
+                    and isinstance(node.args[0], torch.fx.Node)
+                    and node.args[0] not in elided_scalar_nodes
+                )
+                if isinstance(
+                    value, torch.SymBool
+                ) and not free_unbacked_symbols(value):
+                    scalar_substitutions[node] = guard_bool(value)
+                    if not is_sym_metadata_output:
+                        elided_scalar_nodes.add(node)
+                elif isinstance(
+                    value, torch.SymInt
+                ) and not free_unbacked_symbols(value):
+                    scalar_substitutions[node] = guard_int(value)
+                    if not is_sym_metadata_output:
+                        elided_scalar_nodes.add(node)
+                elif node.target in _SYM_METADATA_TARGETS and isinstance(
+                    value, bool
                 ):
-                    specialized[node] = guard_int(value)
+                    scalar_substitutions[node] = bool(value)
+                    if not is_sym_metadata_output:
+                        elided_scalar_nodes.add(node)
+                elif node.target in _SYM_METADATA_TARGETS and isinstance(
+                    value, int
+                ):
+                    scalar_substitutions[node] = int(value)
+                    if not is_sym_metadata_output:
+                        elided_scalar_nodes.add(node)
 
             # Keep the AOT graph intact. Its forward may still be executed
             # when the caller only imports the graph.
             def substitute_scalar(arg):
-                return specialized.get(arg, arg)
+                return scalar_substitutions.get(arg, arg)
 
-            output = next(
-                node for node in _gm.graph.nodes if node.op == "output"
-            )
             tensor_outputs = []
             non_tensor_outputs = {}
-            for i, value in enumerate(output.args[0]):
+            for i, value in enumerate(output_items):
                 if not isinstance(value, torch.fx.Node):
                     non_tensor_outputs[i] = value
-                elif value in specialized:
-                    non_tensor_outputs[i] = specialized[value]
+                elif value in elided_scalar_nodes:
+                    non_tensor_outputs[i] = scalar_substitutions[value]
                 else:
                     tensor_outputs.append(value)
             graph = Graph(
@@ -1099,7 +1347,7 @@ class DynamoCompiler:
             # collect each type of nodes into the corresponding list.
             # ===--------------------------------------------------
             for i, node in enumerate(all_nodes):
-                if node in specialized or i in scalar_positions:
+                if node in elided_scalar_nodes or i in scalar_positions:
                     continue
                 if i in params_pos:
                     param_nodes.append(node)
@@ -1125,11 +1373,19 @@ class DynamoCompiler:
                     if _is_unsupported_get_attr(gm_node):
                         continue
                     source_meta = extract_source_meta(gm_node)
-                    node_users = [
-                        str(user)
-                        for user in gm_node.users
-                        if user not in specialized
-                    ]
+                    if (
+                        gm_node in scalar_substitutions
+                        and gm_node not in elided_scalar_nodes
+                    ):
+                        node_users = (
+                            ["output"] if output in gm_node.users else []
+                        )
+                    else:
+                        node_users = [
+                            str(user)
+                            for user in gm_node.users
+                            if user not in elided_scalar_nodes
+                        ]
 
                     if gm_node.op == "call_function":
                         schema = getattr(gm_node.target, "_schema", None)
@@ -1149,6 +1405,11 @@ class DynamoCompiler:
                             node_users,
                             gm_node.meta["tensor_meta"].shape,
                             node_dtype,
+                        )
+                        _populate_layout_meta(
+                            buddy_node,
+                            gm_node,
+                            placeholder_values.get(gm_node),
                         )
 
                     elif gm_node.op == "output":
@@ -1171,6 +1432,7 @@ class DynamoCompiler:
                             gm_node.meta["tensor_meta"].shape,
                             node_dtype,
                         )
+                        _populate_layout_meta(buddy_node, gm_node)
                     elif gm_node.op == "get_attr":
                         if "_tensor_constant" in gm_node.name:
                             import re
@@ -1286,6 +1548,7 @@ class DynamoCompiler:
                         buddy_node._torch_out_kwarg_names = (
                             self._extract_tensor_out_kwarg_names(gm_node.target)
                         )
+                        _populate_layout_meta(buddy_node, gm_node)
                     buddy_node._source_meta = source_meta
                     graph.add_node(node=buddy_node, node_type=node_type)
             # ===--------------------------------------------------
@@ -1308,6 +1571,37 @@ class DynamoCompiler:
                 transform_list.append(trace_insertion(self._trace))
             graph._enabled_external_groups = enabled_external_groups
             graph.perform(transform_list)
+
+            # These ATen ops promise a particular output layout. The
+            # memref lowering can materialize a contiguous buffer, e.g.
+            # for a transposed clone or a channels-last resize.
+            output_strides = {}
+            uninitialized = set()
+            scalar_output_casters = {}
+            for index, node in enumerate(tensor_outputs):
+                caster = _scalar_output_caster(node)
+                if caster is not None:
+                    scalar_output_casters[index] = caster
+                schema = getattr(node.target, "_schema", None)
+                if schema is not None and schema.name in (
+                    "aten::clone",
+                    "aten::empty_strided",
+                    "aten::_upsample_inter_area2d",
+                    "aten::_upsample_lanczos2d_aa",
+                ):
+                    if schema.name == "aten::empty_strided":
+                        uninitialized.add(index)
+                    output_strides[index] = tuple(
+                        int(stride)
+                        for stride in node.meta["tensor_meta"].stride
+                    )
+
+            graph._scalar_positions = scalar_positions
+            graph._tensor_outputs_count = len(tensor_outputs)
+            graph._non_tensor_outputs = non_tensor_outputs
+            graph._output_strides = output_strides
+            graph._uninitialized_outputs = uninitialized
+            graph._scalar_output_casters = scalar_output_casters
             self._imported_graphs.append(graph)
             self._imported_params[graph] = params_flat
             if return_type == "eager":
@@ -1319,28 +1613,8 @@ class DynamoCompiler:
                     else None
                 )
 
-                # These ATen ops promise a particular output layout. The
-                # memref lowering can materialize a contiguous buffer, e.g.
-                # for a transposed clone or a channels-last resize.
-                output_strides = {}
-                uninitialized = set()
-                for index, node in enumerate(tensor_outputs):
-                    schema = getattr(node.target, "_schema", None)
-                    if schema is not None and schema.name in (
-                        "aten::clone",
-                        "aten::empty_strided",
-                        "aten::_upsample_inter_area2d",
-                        "aten::_upsample_lanczos2d_aa",
-                    ):
-                        if schema.name == "aten::empty_strided":
-                            uninitialized.add(index)
-                        output_strides[index] = tuple(
-                            int(stride)
-                            for stride in node.meta["tensor_meta"].stride
-                        )
-
                 def _exec(*args):
-                    outs = (
+                    raw_outs = (
                         exec_list(
                             *(
                                 arg
@@ -1351,19 +1625,7 @@ class DynamoCompiler:
                         if exec_list is not None
                         else []
                     )
-                    for index, stride in output_strides.items():
-                        out = outs[index]
-                        if out.stride() != stride:
-                            outs[index] = torch.empty_strided(
-                                out.shape,
-                                stride,
-                                dtype=out.dtype,
-                                device=out.device,
-                            )
-                            if index not in uninitialized:
-                                outs[index].copy_(out)
-                    for i, value in non_tensor_outputs.items():
-                        outs.insert(i, value)
+                    outs = self._assemble_graph_outputs(graph, raw_outs)
                     if len(outs) == 1:
                         return outs[0]
                     return tuple(outs)
@@ -1372,6 +1634,90 @@ class DynamoCompiler:
             raise ValueError(
                 f"Unsupported return_type={return_type!r}; expected 'eager' or 'buddy'."
             )
+
+        gm_output = next(
+            (n for n in gm.graph.nodes if n.op == "output"),
+            None,
+        )
+        raw_output_arg = (
+            gm_output.args[0]
+            if gm_output is not None and gm_output.args
+            else ()
+        )
+        output_was_tuple = isinstance(raw_output_arg, tuple)
+        output_was_list = isinstance(raw_output_arg, list)
+        raw_output_items = (
+            tuple(raw_output_arg)
+            if isinstance(raw_output_arg, (tuple, list))
+            else (raw_output_arg,)
+        )
+        has_sym_metadata_output = any(
+            isinstance(item, torch.fx.Node)
+            and item.op == "call_function"
+            and item.target in _SYM_METADATA_TARGETS
+            for item in raw_output_items
+        )
+        if (
+            has_sym_metadata_output
+            and not any(
+                isinstance(inp, torch.Tensor) and inp.requires_grad
+                for inp in inputs
+            )
+            and all(
+                n.op in ("placeholder", "call_function", "get_attr", "output")
+                and (
+                    n.op != "call_function"
+                    or n.target is operator.getitem
+                    or n.target in _SYM_METADATA_TARGETS
+                    or (
+                        self._resolve_call_function_node_name(n.target)
+                        in self._ops_map
+                        and n.target not in self._aot_autograd_decomposition
+                    )
+                )
+                for n in gm.graph.nodes
+            )
+        ):
+            from torch._subclasses.fake_tensor import (
+                FakeTensor,
+                FakeTensorMode,
+            )
+            from torch.fx.passes.shape_prop import ShapeProp
+
+            class _ValShapeProp(ShapeProp):
+                def run_node(self, n):
+                    res = super().run_node(n)
+                    n.meta["val"] = res
+                    return res
+
+            orig_output_args = gm_output.args
+            try:
+                if not (output_was_tuple or output_was_list):
+                    gm_output.args = ((raw_output_arg,),)
+                with FakeTensorMode(allow_non_fake_inputs=True) as fake_mode:
+                    fake_inputs = [
+                        fake_mode.from_tensor(inp)
+                        if isinstance(inp, torch.Tensor)
+                        and not isinstance(inp, FakeTensor)
+                        else inp
+                        for inp in inputs
+                    ]
+                    _ValShapeProp(gm, fake_mode=fake_mode).propagate(
+                        *fake_inputs
+                    )
+                compiled = _compiler(gm, fake_inputs)
+            finally:
+                gm_output.args = orig_output_args
+
+            if return_type == "eager":
+                return gm.forward
+            if output_was_tuple and len(raw_output_items) == 1:
+                return lambda *args: (compiled(*args),)
+            if output_was_list:
+                if len(raw_output_items) == 1:
+                    return lambda *args: [compiled(*args)]
+                return lambda *args: list(compiled(*args))
+            return compiled
 
         return aot_module_simplified(
             gm,
@@ -1687,6 +2033,32 @@ class DynamoCompiler:
 
         return exec_buddy_graph
 
+    def _assemble_graph_outputs(self, graph, raw_outs: list) -> list:
+        outs = list(raw_outs)
+        output_strides = getattr(graph, "_output_strides", {})
+        uninitialized = getattr(graph, "_uninitialized_outputs", set())
+        scalar_casters = getattr(graph, "_scalar_output_casters", {})
+        non_tensor_outputs = getattr(graph, "_non_tensor_outputs", {})
+        for index, stride in output_strides.items():
+            out = outs[index]
+            if out.stride() != stride:
+                outs[index] = torch.empty_strided(
+                    out.shape,
+                    stride,
+                    dtype=out.dtype,
+                    device=out.device,
+                )
+                if index not in uninitialized:
+                    outs[index].copy_(out)
+        for index, caster in scalar_casters.items():
+            out = outs[index]
+            outs[index] = caster(
+                out.item() if isinstance(out, torch.Tensor) else out
+            )
+        for i, value in sorted(non_tensor_outputs.items()):
+            outs.insert(i, value)
+        return outs
+
     def dynamo_run(self):
         """
         A callable method that wraps around the `exec_buddy_graph` method.
@@ -1697,7 +2069,29 @@ class DynamoCompiler:
         """
         # Dynamo's graph break may import more than one graph.
         graph = self._imported_graphs[-1]
-        return self._dynamo_run_for_graph(graph)
+        tensor_outputs_count = getattr(graph, "_tensor_outputs_count", None)
+        exec_list = (
+            self._dynamo_run_for_graph(graph)
+            if tensor_outputs_count != 0
+            else None
+        )
+        scalar_positions = getattr(graph, "_scalar_positions", set())
+
+        def _run(*args):
+            raw_outs = (
+                exec_list(
+                    *(
+                        arg
+                        for i, arg in enumerate(args)
+                        if i not in scalar_positions
+                    )
+                )
+                if exec_list is not None
+                else []
+            )
+            return self._assemble_graph_outputs(graph, raw_outs)
+
+        return _run
 
 
 class TorchCompileBackend:
@@ -1707,6 +2101,8 @@ class TorchCompileBackend:
     The backend callable signature is:
         backend(gm, example_inputs) -> callable
     """
+
+    _is_buddy_compiler_backend = True
 
     def __init__(self, compiler: DynamoCompiler) -> None:
         self._compiler = compiler
