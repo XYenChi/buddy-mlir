@@ -265,6 +265,7 @@ class Graph:
         graph_instance.add_node(op_node)
         # The op_node is now part of the graph's body
         """
+        node._graph = self
         node_idx = len(self._body)
         self._body.append(node)
         self.node_table[node.name] = node

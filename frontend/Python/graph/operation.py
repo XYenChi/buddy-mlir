@@ -1602,6 +1602,17 @@ class SymStorageOffsetOp(Op):
         self._op_type = OpType.ShapeType
 
 
+class SymIsContiguousOp(Op):
+    """
+    Symbolic contiguity operation.
+    Implements aten.sym_is_contiguous: Check symbolic contiguity for a memory format.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ShapeType
+
+
 class UnfoldOp(Op):
     """
     Unfold operation.
