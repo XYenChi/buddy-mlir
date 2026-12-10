@@ -28,10 +28,20 @@ class TensorDType(Enum):
     Members:
     - Int8: str
         Represents the 8-bit integer data type.
+    - UInt8: str
+        Represents the unsigned 8-bit integer data type.
+    - Int16: str
+        Represents the 16-bit integer data type.
+    - UInt16: str
+        Represents the unsigned 16-bit integer data type.
     - Int32: str
         Represents the 32-bit integer data type.
+    - UInt32: str
+        Represents the unsigned 32-bit integer data type.
     - Int64: str
         Represents the 64-bit integer data type.
+    - UInt64: str
+        Represents the unsigned 64-bit integer data type.
     - Float16: str
         Represents the 16-bit floating-point data type.
     - BFloat16: str
@@ -42,6 +52,8 @@ class TensorDType(Enum):
         Represents the 64-bit floating-point data type.
     - Bool: str
         Represents the boolean data type.
+    - Complex32: str
+        Represents the complex32 data type (complex<f16>).
     - Complex64: str
         Represents the complex64 data type (complex<f32>).
     - Complex128: str
@@ -49,8 +61,11 @@ class TensorDType(Enum):
     """
 
     Int8 = "int8"
-    Int32 = "int32"
     UInt8 = "uint8"
+    Int16 = "int16"
+    UInt16 = "uint16"
+    Int32 = "int32"
+    UInt32 = "uint32"
     UInt64 = "uint64"
     Int64 = "int64"
     Float16 = "float16"
@@ -58,6 +73,7 @@ class TensorDType(Enum):
     Float32 = "float32"
     Float64 = "float64"
     Bool = "bool"
+    Complex32 = "complex32"
     Complex64 = "complex64"
     Complex128 = "complex128"
 
