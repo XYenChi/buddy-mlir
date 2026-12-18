@@ -10,15 +10,15 @@ Install PyTorch and the latest prebuilt `buddy` wheel (Python >= 3.12, Linux `x8
 
 ```bash
 # Linux x86_64: install PyTorch (CPU index) and the latest prebuilt buddy wheel
-pip install "torch>=2.10.0" numpy --extra-index-url https://download.pytorch.org/whl/cpu
-pip install --no-deps "$(curl -fsSL https://api.github.com/repos/buddy-compiler/buddy-mlir/releases/latest | grep -oE "https://[^\"]+/buddy-[0-9][^\"]+-manylinux[^\"]+_$(uname -m)\.whl" | head -n 1)"
+pip install "torch>=2.10.0" numpy --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+pip install --no-index --no-deps --find-links "$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/buddy-compiler/buddy-mlir/releases/latest | sed 's|/releases/tag/|/releases/expanded_assets/|')" buddy
 ```
 
 On a native Linux `riscv64` host, fetch `torch` from the Ruyi package index alongside the `riscv64` wheel from GitHub Releases:
 
 ```bash
 uv pip install --index-strategy unsafe-best-match --extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/ "torch>=2.10.0" numpy
-uv pip install --no-deps "$(curl -fsSL https://api.github.com/repos/buddy-compiler/buddy-mlir/releases/latest | grep -oE "https://[^\"]+/buddy-[0-9][^\"]+-manylinux[^\"]+_riscv64\.whl" | head -n 1)"
+uv pip install --no-index --no-deps --find-links "$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/buddy-compiler/buddy-mlir/releases/latest | sed 's|/releases/tag/|/releases/expanded_assets/|')" buddy
 ```
 
 ### 1. In-Process JIT Compilation (`torch.compile`)
@@ -54,35 +54,30 @@ Use `DynamoCompiler.importer_by_export` (powered by `torch.export.export`) to ex
 import torch
 from torch._inductor.decomposition import decompositions as inductor_decomp
 from buddy.compiler.frontend import DynamoCompiler
-from buddy.compiler.graph import GraphDriver
 from buddy.compiler.ops import tosa
 
 
-class MLP(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.fc = torch.nn.Linear(128, 64)
-
-    def forward(self, x):
-        return torch.relu(self.fc(x))
+class MatMulRelu(torch.nn.Module):
+    def forward(self, a, b):
+        return torch.relu(torch.matmul(a, b))
 
 
-model = MLP().eval()
-x = torch.randn(1, 128, dtype=torch.float32)
+model = MatMulRelu().eval()
+a = torch.randn(64, 64, dtype=torch.float32)
+b = torch.randn(64, 64, dtype=torch.float32)
 
 compiler = DynamoCompiler(
     primary_registry=tosa.ops_registry,
     aot_autograd_decomposition=inductor_decomp,
 )
 with torch.no_grad():
-    graphs = compiler.importer_by_export(model, x)
+    graphs = compiler.importer_by_export(model, a, b)
 
-driver = GraphDriver(graphs[0])
-driver.subgraphs[0].lower_to_top_level_ir()
-print(driver.subgraphs[0]._imported_module)
+graphs[0].lower_to_top_level_ir()
+print(graphs[0]._imported_module)
 ```
 
-See [`examples/BuddyJIT/README.md`](examples/BuddyJIT/README.md) for executing exported graphs via `compiler.dynamo_run()`, and [Building and running the model](#building-and-running-the-model) for compiling full HuggingFace models into standalone `.rax` packages for `buddy-cli`.
+For parameterized `torch.nn.Module` models (with weights and biases), use `compiler.importer(model, *inputs)` to extract both the MLIR graph and flat model parameters (`compiler.imported_params[graphs[0]]`). See [`examples/BuddyJIT/README.md`](examples/BuddyJIT/README.md) for executing exported graphs via `compiler.dynamo_run()`, and [Building and running the model](#building-and-running-the-model) for compiling full HuggingFace models into standalone `.rax` packages for `buddy-cli`.
 
 ## Getting Started
 
