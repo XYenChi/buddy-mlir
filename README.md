@@ -2,6 +2,88 @@
 
 An MLIR-based compiler framework designed for a co-design ecosystem from DSL (domain-specific languages) to DSA (domain-specific architectures). ([Project page](https://buddy.ruyiai.org/))
 
+## Quick Start with PyTorch (`torch.compile` / `torch.export`)
+
+### Online Installation via `pip`
+
+Install PyTorch and the latest prebuilt `buddy` wheel (Python >= 3.12, Linux `x86_64` or `riscv64`) directly from [GitHub Releases](https://github.com/buddy-compiler/buddy-mlir/releases):
+
+```bash
+# Linux x86_64: install PyTorch (CPU index) and the latest prebuilt buddy wheel
+pip install "torch>=2.10.0" numpy --extra-index-url https://download.pytorch.org/whl/cpu
+pip install --no-deps "$(curl -fsSL https://api.github.com/repos/buddy-compiler/buddy-mlir/releases/latest | grep -oE "https://[^\"]+/buddy-[0-9][^\"]+-manylinux[^\"]+_$(uname -m)\.whl" | head -n 1)"
+```
+
+On a native Linux `riscv64` host, fetch `torch` from the Ruyi package index alongside the `riscv64` wheel from GitHub Releases:
+
+```bash
+uv pip install --index-strategy unsafe-best-match --extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/ "torch>=2.10.0" numpy
+uv pip install --no-deps "$(curl -fsSL https://api.github.com/repos/buddy-compiler/buddy-mlir/releases/latest | grep -oE "https://[^\"]+/buddy-[0-9][^\"]+-manylinux[^\"]+_riscv64\.whl" | head -n 1)"
+```
+
+### 1. In-Process JIT Compilation (`torch.compile`)
+
+Use `dynamo_compiler` (`buddy.compiler.frontend`) as a plug-and-play `torch.compile` backend to lower captured FX graphs through MLIR and execute them in-process:
+
+```python
+import torch
+from buddy.compiler.frontend import dynamo_compiler
+
+
+class MatrixMultiply(torch.nn.Module):
+    def forward(self, a, b):
+        return torch.matmul(a, b)
+
+
+model = MatrixMultiply()
+compiled_model = torch.compile(model, backend=dynamo_compiler)
+
+a = torch.randn(256, 256, dtype=torch.float32)
+b = torch.randn(256, 256, dtype=torch.float32)
+out = compiled_model(a, b)
+assert torch.allclose(out, model(a, b), atol=1e-4, rtol=1e-4)
+```
+
+> **Note:** When running in-process JIT execution outside a local `buddy-mlir` source build tree, point `LLVM_LIBS_DIR` to the directory containing `libmlir_runner_utils.so`, `libmlir_c_runner_utils.so`, and `libomp.so` (e.g., `llvm/build/lib` or the `lib/` directory extracted from the release `buddy-*.tar.zst` archive).
+
+### 2. Ahead-of-Time Graph & MLIR Export (`torch.export`)
+
+Use `DynamoCompiler.importer_by_export` (powered by `torch.export.export`) to export a `torch.nn.Module` and lower it into MLIR dialects (`tosa` / `linalg`):
+
+```python
+import torch
+from torch._inductor.decomposition import decompositions as inductor_decomp
+from buddy.compiler.frontend import DynamoCompiler
+from buddy.compiler.graph import GraphDriver
+from buddy.compiler.ops import tosa
+
+
+class MLP(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = torch.nn.Linear(128, 64)
+
+    def forward(self, x):
+        return torch.relu(self.fc(x))
+
+
+model = MLP().eval()
+x = torch.randn(1, 128, dtype=torch.float32)
+
+compiler = DynamoCompiler(
+    primary_registry=tosa.ops_registry,
+    aot_autograd_decomposition=inductor_decomp,
+)
+with torch.no_grad():
+    graphs = compiler.importer_by_export(model, x)
+
+driver = GraphDriver(graphs[0])
+driver.subgraphs[0].lower_to_top_level_ir()
+print(driver.subgraphs[0]._imported_module)
+```
+
+See [`examples/BuddyJIT/README.md`](examples/BuddyJIT/README.md) for executing exported graphs via `compiler.dynamo_run()`, and [Building and running the model](#building-and-running-the-model) for compiling full HuggingFace models into standalone `.rax` packages for `buddy-cli`.
+
 ## Getting Started
 
 ### Dependencies
@@ -246,6 +328,20 @@ pip install buddy-*.whl --no-deps
 python -c "import buddy; import buddy_mlir; print('ok')"
 buddy-opt --help
 ```
+
+## Releases & Cadence
+
+`buddy-mlir` follows an automated release schedule managed by the [`build-manylinux` workflow](.github/workflows/build-manylinux.yml) (running daily at `18:30 UTC` / `02:30 Asia/Shanghai` after passing the `check-buddy` test suite inside official `manylinux` containers):
+
+- **Weekly Stable Releases (`release/v*`)**: Published automatically **every Sunday** as `release/v<MAJOR>.<MINOR>.<PATCH>` and marked as the latest release on [GitHub Releases](https://github.com/buddy-compiler/buddy-mlir/releases).
+- **Nightly Pre-releases (`nightly/v*`)**: Published **Monday through Saturday** as `nightly/v<MAJOR>.<MINOR>.<PATCH>.dev<YYYYMMDD>` whenever new commits have landed on `main` since the previous release.
+- **On-Demand Releases**: Manual `patch`, `minor`, and `major` releases can also be triggered via workflow dispatch when needed.
+
+Each release publishes prebuilt Linux `x86_64` and `riscv64` artifacts:
+
+- `buddy-<version>-cp312-abi3-manylinux_*.whl`: Prebuilt Python wheel targeting the CPython 3.12+ Stable ABI (`abi3`), bundling `buddy`, `buddy_mlir` Python bindings, and CLI entry points (`buddy-opt`, `buddy-translate`, `buddy-llc`, `buddy-cli`, `rax-pack`, `rax-inspect`).
+- `buddy-<version>-cp312-abi3-manylinux_*.tar.zst` and `llvm-<llvm_version>-cp312-abi3-manylinux_*.tar.zst`: Self-contained binary and library archives (including MLIR runner libraries and OpenMP runtime).
+- `buddy-cli-<version>.<arch>`: Standalone native CLI binary for executing `.rax` model bundles on `x86_64` and `riscv64`.
 
 ## Examples
 
