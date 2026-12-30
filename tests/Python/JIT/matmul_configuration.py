@@ -1,11 +1,16 @@
 # RUN: %PYTHON %s
 
-import platform
 import unittest
 
+import buddy_mlir.ir as ir
 import torch
-from buddy.compiler.frontend import DynamoCompiler, make_default_torch_backend
+from buddy.compiler.frontend import (
+    DynamoCompiler,
+    _host_has_riscv_v,
+    make_default_torch_backend,
+)
 from buddy.compiler.graph import Graph
+from buddy.compiler.graph.graph import _should_run_matmul_decode_pass
 from buddy.compiler.ops import tosa
 from torch._inductor.decomposition import decompositions
 
@@ -65,8 +70,7 @@ class TestMatmulConfiguration(unittest.TestCase):
                 self.run_batch_matmul(size)
 
     @unittest.skipUnless(
-        platform.machine() == "riscv64"
-        and torch.backends.cpu.get_cpu_capability() == "RVV",
+        _host_has_riscv_v(),
         "requires an RVV execution target",
     )
     def test_scalable_rvv(self):
@@ -78,6 +82,63 @@ class TestMatmulConfiguration(unittest.TestCase):
         compiled = torch.compile(Matmul().eval(), backend=backend)
         torch.testing.assert_close(compiled(a, b), a @ b, atol=1e-4, rtol=1e-4)
 
+    def test_default_target_vector_selection_and_decode_matmul(self):
+        torch.manual_seed(11)
+        for n in (64, 43):
+            with self.subTest(n=n):
+                x, w = torch.randn(1, 32), torch.randn(32, n)
+                compiler = DynamoCompiler(
+                    primary_registry=tosa.ops_registry,
+                    aot_autograd_decomposition=decompositions,
+                )
+                compiler.importer_by_export(Matmul(), x, w)
+                execute = compiler.dynamo_run()
+                torch.testing.assert_close(
+                    execute(x, w)[0], x @ w, atol=1e-4, rtol=1e-4
+                )
+                expected_vec = (
+                    "vector<[4]xf32>"
+                    if _host_has_riscv_v()
+                    else "vector<32xf32>"
+                )
+                ir_text = str(compiler._imported_graphs[-1]._imported_module)
+                self.assertIn(expected_vec, ir_text)
+                if n == 64:
+                    self.assertRegex(
+                        ir_text,
+                        r"(?s)%(\w+) = llvm\.mlir\.constant\(64 : i64\)"
+                        r".*omp\.loop_nest[^\n]*to \(%\1\)",
+                    )
+
+        # Direct Graph.lower_to_llvm_ir() stays target-neutral (32 fixed lanes).
+        x_aot, w_aot = torch.randn(8, 32), torch.randn(32, 32)
+        aot_compiler = DynamoCompiler(
+            primary_registry=tosa.ops_registry,
+            aot_autograd_decomposition=decompositions,
+        )
+        (aot_graph,) = aot_compiler.importer_by_export(Matmul(), x_aot, w_aot)
+        aot_graph.compile()
+        self.assertIn("vector<32xf32>", str(aot_graph._imported_module))
+
+        # Non-unit-last-stride buffers must not be routed to decode vector.load.
+        with ir.Context():
+            strided_mod = ir.Module.parse(
+                "module {\n"
+                "  func.func @decode("
+                "%a: memref<1x16xf32>, "
+                "%b: memref<16x16xf32, strided<[1, 16]>>, "
+                "%c: memref<1x16xf32>) {\n"
+                "    linalg.matmul ins(%a, %b : memref<1x16xf32>, "
+                "memref<16x16xf32, strided<[1, 16]>>) "
+                "outs(%c : memref<1x16xf32>)\n"
+                "    return\n"
+                "  }\n"
+                "}\n"
+            )
+            self.assertFalse(
+                _should_run_matmul_decode_pass(strided_mod.operation, 8)
+            )
+
     def test_invalid_configuration(self):
         graph = Graph.__new__(Graph)
         for size in (0, -1, True, "4"):
@@ -86,6 +147,11 @@ class TestMatmulConfiguration(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "positive integer"),
             ):
                 graph.lower_to_llvm_ir(matmul_vector_size=size)
+            with (
+                self.subTest(vscale=size),
+                self.assertRaisesRegex(ValueError, "positive integer"),
+            ):
+                graph.lower_to_llvm_ir(matmul_vscale=size)
             with (
                 self.subTest(compiler_size=size),
                 self.assertRaisesRegex(ValueError, "positive integer"),

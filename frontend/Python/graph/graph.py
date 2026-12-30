@@ -100,13 +100,103 @@ def make_output_memref_descriptor(ranks, dtypes):
     return OutputDescriptor
 
 
-def _validate_matmul_vector_config(
-    matmul_vector_size: int, matmul_vector_type: str
+def _has_unit_last_stride(memref_ty: ir.MemRefType) -> bool:
+    if not memref_ty.has_static_shape or memref_ty.rank < 2:
+        return False
+    strides, _ = memref_ty.get_strides_and_offset()
+    return bool(strides) and strides[-1] == 1
+
+
+def _validate_partial_matmul_vector_config(
+    matmul_vector_size: int | None,
+    matmul_vector_type: str | None,
+    matmul_vscale: int | None = None,
 ) -> None:
-    if type(matmul_vector_size) is not int or matmul_vector_size <= 0:
+    if matmul_vector_size is not None and (
+        type(matmul_vector_size) is not int or matmul_vector_size <= 0
+    ):
         raise ValueError("matmul_vector_size must be a positive integer")
-    if matmul_vector_type not in ("fixed", "scalable"):
+    if matmul_vector_type is not None and matmul_vector_type not in (
+        "fixed",
+        "scalable",
+    ):
         raise ValueError("matmul_vector_type must be fixed or scalable")
+    if matmul_vscale is not None and (
+        type(matmul_vscale) is not int or matmul_vscale <= 0
+    ):
+        raise ValueError("matmul_vscale must be a positive integer")
+
+
+def _resolve_matmul_vector_config(
+    matmul_vector_size: int | None, matmul_vector_type: str | None
+) -> tuple[int, str]:
+    """Resolve optional matmul vector parameters with target-neutral defaults."""
+    _validate_partial_matmul_vector_config(
+        matmul_vector_size, matmul_vector_type
+    )
+    resolved_type = (
+        "fixed" if matmul_vector_type is None else matmul_vector_type
+    )
+    resolved_size = (
+        (4 if resolved_type == "scalable" else 32)
+        if matmul_vector_size is None
+        else matmul_vector_size
+    )
+    return resolved_size, resolved_type
+
+
+def _should_run_matmul_decode_pass(module_op, effective_vl: int) -> bool:
+    """Return True when M=1 matmuls are present and safe for N-parallel decode.
+
+    `matmul-vectorization-decode` emits unmasked unit-stride vector loads/stores
+    of width `effective_vl` along N with `vector.fma` and has no N-tail loop,
+    so every rank-2 M==1 `linalg.matmul` in the module must use contiguous
+    unit-last-stride float buffers and an N dimension divisible by
+    `effective_vl`.
+    """
+    found_decode = False
+
+    def visit(op) -> bool:
+        nonlocal found_decode
+        if op.name == "linalg.matmul" and len(op.operands) >= 3:
+            a_ty = op.operands[0].type
+            b_ty = op.operands[1].type
+            c_ty = op.operands[2].type
+            if (
+                isinstance(a_ty, ir.MemRefType)
+                and isinstance(b_ty, ir.MemRefType)
+                and isinstance(c_ty, ir.MemRefType)
+                and a_ty.rank == 2
+                and c_ty.rank == 2
+                and a_ty.has_static_shape
+                and a_ty.shape[0] == 1
+                and c_ty.shape[0] == 1
+            ):
+                elem = c_ty.element_type
+                if not (
+                    isinstance(
+                        elem,
+                        (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type),
+                    )
+                    and a_ty.element_type == elem
+                    and b_ty.element_type == elem
+                    and b_ty.rank == 2
+                    and _has_unit_last_stride(a_ty)
+                    and _has_unit_last_stride(b_ty)
+                    and _has_unit_last_stride(c_ty)
+                    and c_ty.shape[1] > 0
+                    and c_ty.shape[1] % effective_vl == 0
+                ):
+                    return False
+                found_decode = True
+        for region in op.regions:
+            for block in region.blocks:
+                for child in block.operations:
+                    if not visit(child.operation):
+                        return False
+        return True
+
+    return visit(module_op) and found_decode
 
 
 class NodeType(Enum):
@@ -754,15 +844,31 @@ class Graph:
     def lower_to_llvm_ir(
         self,
         *,
-        matmul_vector_size: int = 32,
-        matmul_vector_type: str = "fixed",
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+        matmul_vscale: int | None = None,
     ):
         """
         Lower graph to llvm ir.
 
         Scalable matmul vectors require support from the compilation target.
         """
-        _validate_matmul_vector_config(matmul_vector_size, matmul_vector_type)
+        _validate_partial_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type, matmul_vscale
+        )
+        matmul_vector_size, matmul_vector_type = _resolve_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
+        )
+        effective_vl = (
+            matmul_vector_size * (matmul_vscale or 2)
+            if matmul_vector_type == "scalable"
+            else matmul_vector_size
+        )
+        decode_vl = (
+            matmul_vector_size * matmul_vscale
+            if matmul_vector_type == "scalable" and matmul_vscale is not None
+            else (matmul_vector_size if matmul_vector_type == "fixed" else None)
+        )
         if self._imported_module is None:
             self.lower_to_top_level_ir()
 
@@ -789,13 +895,28 @@ class Graph:
             pm.add("func.func(eliminate-memref-copy)")
             pm.add("func.func(assume-tight-memref-layout)")
             pm.add("func.func(staticize-memref-layout)")
+            pm.run(self._imported_module.operation)
+            use_decode = (
+                decode_vl is not None
+                and _should_run_matmul_decode_pass(
+                    self._imported_module.operation, decode_vl
+                )
+            )
+            pm = PassManager("builtin.module")
+            if use_decode:
+                pm.add(
+                    "matmul-vectorization-decode{"
+                    f"vector-size={matmul_vector_size} "
+                    f"vector-type={matmul_vector_type}"
+                    "}"
+                )
             pm.add(
                 "matmul-vectorization{"
                 f"vector-size={matmul_vector_size} "
                 f"vector-type={matmul_vector_type}"
                 "}"
             )
-            pm.add(f"batchmatmul-optimize{{vector-size={matmul_vector_size}}}")
+            pm.add(f"batchmatmul-optimize{{vector-size={effective_vl}}}")
             pm.add("convert-linalg-to-affine-loops")
             pm.add("convert-vector-to-scf")
             pm.add("lower-affine")
@@ -822,8 +943,9 @@ class Graph:
     def compile(
         self,
         *,
-        matmul_vector_size: int = 32,
-        matmul_vector_type: str = "fixed",
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+        matmul_vscale: int | None = None,
     ):
         """
         Compile graph from Buddy Graph to LLVM IR.
@@ -832,6 +954,7 @@ class Graph:
         self.lower_to_llvm_ir(
             matmul_vector_size=matmul_vector_size,
             matmul_vector_type=matmul_vector_type,
+            matmul_vscale=matmul_vscale,
         )
 
 

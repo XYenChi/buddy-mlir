@@ -25,12 +25,15 @@
 import contextlib
 import ctypes
 import ctypes.util
+import functools
 import operator
 import os
 import platform
+import sys
 from pathlib import Path
 from typing import Any
 
+import buddy_mlir.ir as ir
 import numpy as np
 import torch
 import torch._dynamo as dynamo
@@ -40,7 +43,7 @@ from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from .graph import DeviceType, Graph, NodeType, TensorDType
-from .graph.graph import _validate_matmul_vector_config
+from .graph.graph import _validate_partial_matmul_vector_config
 from .graph.operation import *
 from .graph.source_meta import extract_source_meta
 from .graph.transform import (
@@ -62,6 +65,51 @@ EXTERNAL_CALL_TRANSFORM_GROUPS = {
 EXTERNAL_CALL_GROUP_LIBS = {
     "rng": "libbuddy_external_rng",
 }
+
+
+def _host_has_riscv_v() -> bool:
+    """Return whether the active execution host supports RISC-V Vector 1.0."""
+    if platform.machine() != "riscv64":
+        return False
+    if torch.backends.cpu.get_cpu_capability() == "RVV":
+        return True
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            libc = ctypes.CDLL(None)
+            getauxval = libc.getauxval
+            getauxval.argtypes = [ctypes.c_ulong]
+            getauxval.restype = ctypes.c_ulong
+            # AT_HWCAP == 16, COMPAT_HWCAP_ISA_V == 1 << ('V' - 'A').
+            return bool(getauxval(16) & (1 << 21))
+    return False
+
+
+@functools.lru_cache(maxsize=1)
+def _host_riscv_vscale() -> int | None:
+    """Return host RISC-V vscale (VLEN // 64) when RVV 1.0 is available."""
+    if not _host_has_riscv_v():
+        return None
+    env_vlen = os.environ.get("BUDDY_RISCV_VLEN", "").strip()
+    if env_vlen.isdigit() and int(env_vlen) >= 64 and int(env_vlen) % 64 == 0:
+        return int(env_vlen) // 64
+    with contextlib.suppress(Exception), ir.Context():
+        module = ir.Module.parse(
+            "module {\n"
+            "  llvm.func @_mlir_ciface_buddy_vscale(%out: !llvm.ptr) {\n"
+            '    %v = "llvm.intr.vscale"() : () -> i64\n'
+            "    llvm.store %v, %out : i64, !llvm.ptr\n"
+            "    llvm.return\n"
+            "  }\n"
+            "}\n"
+        )
+        ee = ExecutionEngine(module, opt_level=2, enable_pic=True)
+        out = ctypes.c_int64(0)
+        out_ptr = ctypes.c_void_p(ctypes.addressof(out))
+        packed = (ctypes.c_void_p * 1)(ctypes.addressof(out_ptr))
+        ee.lookup("buddy_vscale")(packed)
+        if out.value > 0:
+            return int(out.value)
+    return 2
 
 
 def _is_unsupported_get_attr(gm_node) -> bool:
@@ -155,9 +203,8 @@ class DynamoCompiler:
             _ops_map: The torch aten ops map with buddy ops.
 
         """
-        _validate_matmul_vector_config(
-            32 if matmul_vector_size is None else matmul_vector_size,
-            "fixed" if matmul_vector_type is None else matmul_vector_type,
+        _validate_partial_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
         )
         # Make custom dynamo compiler take effect.
         dynamo.reset()
@@ -1388,19 +1435,27 @@ class DynamoCompiler:
         """
         Build an execution callable for a specific Buddy graph.
         """
+        _validate_partial_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
+        )
         if matmul_vector_size is None:
-            matmul_vector_size = (
-                32
-                if self._matmul_vector_size is None
-                else self._matmul_vector_size
-            )
+            matmul_vector_size = self._matmul_vector_size
         if matmul_vector_type is None:
-            matmul_vector_type = (
-                "fixed"
-                if self._matmul_vector_type is None
-                else self._matmul_vector_type
-            )
-        _validate_matmul_vector_config(matmul_vector_size, matmul_vector_type)
+            matmul_vector_type = self._matmul_vector_type
+        if (
+            matmul_vector_size is None
+            and matmul_vector_type is None
+            and _host_has_riscv_v()
+        ):
+            matmul_vector_size, matmul_vector_type = 4, "scalable"
+        effective_type = (
+            "fixed" if matmul_vector_type is None else matmul_vector_type
+        )
+        matmul_vscale = (
+            _host_riscv_vscale()
+            if effective_type == "scalable" and _host_has_riscv_v()
+            else None
+        )
 
         def get_lib_extension():
             if platform.system() == "Linux":
@@ -1464,6 +1519,7 @@ class DynamoCompiler:
         graph.compile(
             matmul_vector_size=matmul_vector_size,
             matmul_vector_type=matmul_vector_type,
+            matmul_vscale=matmul_vscale,
         )
 
         # Collect dependency libraries.
