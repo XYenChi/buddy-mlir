@@ -1457,14 +1457,7 @@ class DynamoCompiler:
             and _host_has_riscv_v()
         ):
             matmul_vector_size, matmul_vector_type = 4, "scalable"
-        effective_type = (
-            "fixed" if matmul_vector_type is None else matmul_vector_type
-        )
-        matmul_vscale = (
-            _host_riscv_vscale()
-            if effective_type == "scalable" and _host_has_riscv_v()
-            else None
-        )
+        matmul_vscale = _host_riscv_vscale() if _host_has_riscv_v() else None
 
         def get_lib_extension():
             if platform.system() == "Linux":
