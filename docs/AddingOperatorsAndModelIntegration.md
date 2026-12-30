@@ -191,14 +191,18 @@ runner = dynamo_compiler.dynamo_run()
 out_tensors = runner(input_tensor_0, input_tensor_1, ...)
 ```
 
-Optional keyword arguments `matmul_vector_size` (positive `int`) and
-`matmul_vector_type` (`"fixed"` or `"scalable"`) can be passed to
+Optional keyword arguments `matmul_vector_size` (positive `int`),
+`matmul_vector_type` (`"fixed"` or `"scalable"`), and
+`matmul_allow_fp_reassoc` (`bool`, default `False`) can be passed to
 `DynamoCompiler(...)`, `dynamo_compiler.dynamo_run(...)`, or
 `make_default_torch_backend(...)` to configure `linalg.matmul` and
-`linalg.batch_matmul` vectorization during JIT lowering. When omitted during
-in-process JIT execution, RISC-V Vector 1.0 hosts default to `4` scalable lanes
-(`vector<[4]xf32>`), whereas direct `Graph.lower_to_llvm_ir()` calls remain
-target-neutral (`32` fixed lanes unless specified).
+`linalg.batch_matmul` lowering. When omitted during in-process JIT execution,
+RISC-V Vector 1.0 hosts default to `4` scalable lanes (`vector<[4]xf32>`),
+whereas direct `Graph.lower_to_llvm_ir()` calls remain target-neutral (`32`
+fixed lanes unless specified). Setting `matmul_allow_fp_reassoc=True` opts into
+K-vectorized horizontal SIMD dot-product reductions (`fastmath<reassoc>`) for
+fused transposed-RHS contractions; leaving it `False` preserves bit-identical
+sequential-K FMA accumulation.
 
 Note: Ensure shared libraries like `libmlir_runner_utils`, `libmlir_c_runner_utils`, and `libomp` are visible locally (paths composed in `frontend.py` for `llvm/build/lib`).
 

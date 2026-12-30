@@ -33,6 +33,10 @@ import torch
 from buddy_mlir import runtime as rt
 from buddy_mlir.passmanager import PassManager
 
+from ._matmul_lowering import (
+    lower_transposed_and_zero_init_matmuls,
+    sweep_unused_private_memref_globals,
+)
 from .operation import *
 from .type import *
 
@@ -111,6 +115,7 @@ def _validate_partial_matmul_vector_config(
     matmul_vector_size: int | None,
     matmul_vector_type: str | None,
     matmul_vscale: int | None = None,
+    matmul_allow_fp_reassoc: bool | None = None,
 ) -> None:
     if matmul_vector_size is not None and (
         type(matmul_vector_size) is not int or matmul_vector_size <= 0
@@ -125,6 +130,11 @@ def _validate_partial_matmul_vector_config(
         type(matmul_vscale) is not int or matmul_vscale <= 0
     ):
         raise ValueError("matmul_vscale must be a positive integer")
+    if (
+        matmul_allow_fp_reassoc is not None
+        and type(matmul_allow_fp_reassoc) is not bool
+    ):
+        raise ValueError("matmul_allow_fp_reassoc must be a boolean")
 
 
 def _resolve_matmul_vector_config(
@@ -847,6 +857,7 @@ class Graph:
         matmul_vector_size: int | None = None,
         matmul_vector_type: str | None = None,
         matmul_vscale: int | None = None,
+        matmul_allow_fp_reassoc: bool = False,
     ):
         """
         Lower graph to llvm ir.
@@ -854,7 +865,10 @@ class Graph:
         Scalable matmul vectors require support from the compilation target.
         """
         _validate_partial_matmul_vector_config(
-            matmul_vector_size, matmul_vector_type, matmul_vscale
+            matmul_vector_size,
+            matmul_vector_type,
+            matmul_vscale,
+            matmul_allow_fp_reassoc,
         )
         matmul_vector_size, matmul_vector_type = _resolve_matmul_vector_config(
             matmul_vector_size, matmul_vector_type
@@ -896,6 +910,14 @@ class Graph:
             pm.add("func.func(assume-tight-memref-layout)")
             pm.add("func.func(staticize-memref-layout)")
             pm.run(self._imported_module.operation)
+            lower_transposed_and_zero_init_matmuls(
+                self._imported_module.operation,
+                vector_size=matmul_vector_size,
+                vector_type=matmul_vector_type,
+                effective_vl=effective_vl,
+                matmul_vscale=matmul_vscale,
+                allow_fp_reassoc=matmul_allow_fp_reassoc,
+            )
             use_decode = (
                 decode_vl is not None
                 and _should_run_matmul_decode_pass(
@@ -917,6 +939,9 @@ class Graph:
                 "}"
             )
             pm.add(f"batchmatmul-optimize{{vector-size={effective_vl}}}")
+            pm.run(self._imported_module.operation)
+            sweep_unused_private_memref_globals(self._imported_module.operation)
+            pm = PassManager("builtin.module")
             pm.add("convert-linalg-to-affine-loops")
             pm.add("convert-vector-to-scf")
             pm.add("lower-affine")
@@ -946,6 +971,7 @@ class Graph:
         matmul_vector_size: int | None = None,
         matmul_vector_type: str | None = None,
         matmul_vscale: int | None = None,
+        matmul_allow_fp_reassoc: bool = False,
     ):
         """
         Compile graph from Buddy Graph to LLVM IR.
@@ -955,6 +981,7 @@ class Graph:
             matmul_vector_size=matmul_vector_size,
             matmul_vector_type=matmul_vector_type,
             matmul_vscale=matmul_vscale,
+            matmul_allow_fp_reassoc=matmul_allow_fp_reassoc,
         )
 
 

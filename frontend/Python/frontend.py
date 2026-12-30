@@ -173,6 +173,7 @@ class DynamoCompiler:
         *,
         matmul_vector_size: int | None = None,
         matmul_vector_type: str | None = None,
+        matmul_allow_fp_reassoc: bool = False,
     ) -> None:
         """
         Initializes the Dynamo Compiler.
@@ -204,7 +205,9 @@ class DynamoCompiler:
 
         """
         _validate_partial_matmul_vector_config(
-            matmul_vector_size, matmul_vector_type
+            matmul_vector_size,
+            matmul_vector_type,
+            matmul_allow_fp_reassoc=matmul_allow_fp_reassoc,
         )
         # Make custom dynamo compiler take effect.
         dynamo.reset()
@@ -221,6 +224,7 @@ class DynamoCompiler:
         self._enable_external_calls = enable_external_calls
         self._matmul_vector_size = matmul_vector_size
         self._matmul_vector_type = matmul_vector_type
+        self._matmul_allow_fp_reassoc = matmul_allow_fp_reassoc
         self._imported_graphs = []
         self._ops_registry = {}
         self._imported_params = {}
@@ -1431,17 +1435,22 @@ class DynamoCompiler:
         *,
         matmul_vector_size: int | None = None,
         matmul_vector_type: str | None = None,
+        matmul_allow_fp_reassoc: bool | None = None,
     ):
         """
         Build an execution callable for a specific Buddy graph.
         """
         _validate_partial_matmul_vector_config(
-            matmul_vector_size, matmul_vector_type
+            matmul_vector_size,
+            matmul_vector_type,
+            matmul_allow_fp_reassoc=matmul_allow_fp_reassoc,
         )
         if matmul_vector_size is None:
             matmul_vector_size = self._matmul_vector_size
         if matmul_vector_type is None:
             matmul_vector_type = self._matmul_vector_type
+        if matmul_allow_fp_reassoc is None:
+            matmul_allow_fp_reassoc = self._matmul_allow_fp_reassoc
         if (
             matmul_vector_size is None
             and matmul_vector_type is None
@@ -1520,6 +1529,7 @@ class DynamoCompiler:
             matmul_vector_size=matmul_vector_size,
             matmul_vector_type=matmul_vector_type,
             matmul_vscale=matmul_vscale,
+            matmul_allow_fp_reassoc=matmul_allow_fp_reassoc,
         )
 
         # Collect dependency libraries.
@@ -1643,6 +1653,7 @@ class DynamoCompiler:
         *,
         matmul_vector_size: int | None = None,
         matmul_vector_type: str | None = None,
+        matmul_allow_fp_reassoc: bool | None = None,
     ):
         """
         Return a callable for the most recently imported graph.
@@ -1650,6 +1661,8 @@ class DynamoCompiler:
         matmul_vector_size and matmul_vector_type configure matmul lowering.
         For example, size 4 with type "scalable" is useful on RVV targets.
         The caller must ensure the execution target supports scalable vectors.
+        matmul_allow_fp_reassoc opts into horizontal SIMD dot-product
+        reassociation for fused transposed-RHS contractions.
         """
         # Dynamo's graph break may import more than one graph.
         graph = self._imported_graphs[-1]
@@ -1657,6 +1670,7 @@ class DynamoCompiler:
             graph,
             matmul_vector_size=matmul_vector_size,
             matmul_vector_type=matmul_vector_type,
+            matmul_allow_fp_reassoc=matmul_allow_fp_reassoc,
         )
 
 
@@ -1687,6 +1701,7 @@ def make_default_torch_backend(
     *,
     matmul_vector_size: int | None = None,
     matmul_vector_type: str | None = None,
+    matmul_allow_fp_reassoc: bool = False,
 ) -> TorchCompileBackend:
     with contextlib.suppress(Exception):
         # Some builds do not eagerly expose `torch._inductor.lowering` as an
@@ -1702,6 +1717,7 @@ def make_default_torch_backend(
         aot_autograd_decomposition=inductor_decomp,
         matmul_vector_size=matmul_vector_size,
         matmul_vector_type=matmul_vector_type,
+        matmul_allow_fp_reassoc=matmul_allow_fp_reassoc,
     )
     return TorchCompileBackend(compiler)
 

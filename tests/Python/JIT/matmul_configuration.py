@@ -4,6 +4,7 @@ import unittest
 
 import buddy_mlir.ir as ir
 import torch
+import torch.nn.functional as F
 from buddy.compiler.frontend import (
     DynamoCompiler,
     _host_has_riscv_v,
@@ -139,6 +140,95 @@ class TestMatmulConfiguration(unittest.TestCase):
                 _should_run_matmul_decode_pass(strided_mod.operation, 8)
             )
 
+    def test_fused_transposed_rhs_and_zero_init_elision(self):
+        torch.manual_seed(19)
+
+        class LinearNoBias(torch.nn.Module):
+            def forward(self, x, w):
+                return F.linear(x, w)
+
+        class AddMMTransposed(torch.nn.Module):
+            def forward(self, bias, x, w):
+                return torch.addmm(bias, x, w.t())
+
+        class AttentionScores(torch.nn.Module):
+            def forward(self, q, k):
+                return torch.matmul(q, k.transpose(-2, -1))
+
+        x, w = torch.randn(37, 131), torch.randn(67, 131)
+        w_t_contig = w.t().contiguous()
+
+        # Default matmul_allow_fp_reassoc=False preserves sequential-K FMA order.
+        ref_comp = DynamoCompiler(
+            primary_registry=tosa.ops_registry,
+            aot_autograd_decomposition=decompositions,
+        )
+        ref_comp.importer_by_export(Matmul(), x, w_t_contig)
+        ref_out = ref_comp.dynamo_run()(x, w_t_contig)[0]
+
+        ordered_comp = DynamoCompiler(
+            primary_registry=tosa.ops_registry,
+            aot_autograd_decomposition=decompositions,
+        )
+        ordered_comp.importer_by_export(LinearNoBias(), x, w)
+        ordered_exec = ordered_comp.dynamo_run()
+        ordered_out = ordered_exec(x, w)[0]
+        self.assertTrue(torch.equal(ordered_out[:, :64], ref_out[:, :64]))
+        torch.testing.assert_close(ordered_out, ref_out, atol=1e-6, rtol=1e-6)
+        ordered_ir = str(ordered_comp._imported_graphs[-1]._imported_module)
+        self.assertNotIn("linalg.transpose", ordered_ir)
+        self.assertNotIn("__constant_", ordered_ir)
+        self.assertIn("omp.loop_nest", ordered_ir)
+
+        # Opt-in matmul_allow_fp_reassoc=True enables horizontal SIMD reduction.
+        reassoc_comp = DynamoCompiler(
+            primary_registry=tosa.ops_registry,
+            aot_autograd_decomposition=decompositions,
+            matmul_allow_fp_reassoc=True,
+        )
+        reassoc_comp.importer_by_export(LinearNoBias(), x, w)
+        reassoc_exec = reassoc_comp.dynamo_run()
+        torch.testing.assert_close(
+            reassoc_exec(x, w)[0],
+            LinearNoBias()(x, w),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+        bias = torch.randn(67)
+        compiled_addmm = torch.compile(
+            AddMMTransposed().eval(),
+            backend=make_default_torch_backend(matmul_allow_fp_reassoc=True),
+        )
+        torch.testing.assert_close(
+            compiled_addmm(bias, x, w),
+            AddMMTransposed()(bias, x, w),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+        q = torch.randn(2, 4, 29, 68)
+        k = torch.randn(2, 4, 31, 68)
+        for reassoc in (False, True):
+            with self.subTest(reassoc=reassoc):
+                comp_attn = DynamoCompiler(
+                    primary_registry=tosa.ops_registry,
+                    aot_autograd_decomposition=decompositions,
+                )
+                comp_attn.importer_by_export(AttentionScores(), q, k)
+                exec_attn = comp_attn.dynamo_run(
+                    matmul_allow_fp_reassoc=reassoc
+                )
+                torch.testing.assert_close(
+                    exec_attn(q, k)[0],
+                    AttentionScores()(q, k),
+                    atol=1e-4,
+                    rtol=1e-4,
+                )
+                attn_ir = str(comp_attn._imported_graphs[-1]._imported_module)
+                self.assertNotIn("linalg.transpose", attn_ir)
+                self.assertNotIn("__constant_", attn_ir)
+
     def test_invalid_configuration(self):
         graph = Graph.__new__(Graph)
         for size in (0, -1, True, "4"):
@@ -161,6 +251,11 @@ class TestMatmulConfiguration(unittest.TestCase):
             graph.lower_to_llvm_ir(matmul_vector_type="unknown")
         with self.assertRaisesRegex(ValueError, "fixed or scalable"):
             DynamoCompiler(matmul_vector_type="unknown")
+        for bad_bool in (1, "true"):
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                graph.lower_to_llvm_ir(matmul_allow_fp_reassoc=bad_bool)
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                DynamoCompiler(matmul_allow_fp_reassoc=bad_bool)
 
 
 if __name__ == "__main__":
